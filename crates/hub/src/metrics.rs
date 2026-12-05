@@ -88,27 +88,22 @@ fn describe_metrics() {
     );
     describe_gauge!(
         "spoa_inflight_frames",
-        "NOTIFY frames currently being processed (holding a shared in-flight gate permit)"
-    );
-    describe_gauge!(
-        "spoa_inflight_gate_capacity",
-        "Capacity of the shared in-flight gate. When spoa_inflight_frames reaches \
-         it, connection read loops stop reading and HAProxy is backpressured \
-         (the excess queues in HAProxy's buffers instead of overloading the hub)."
+        "NOTIFY frames currently being processed"
     );
     describe_counter!(
         "spoa_backpressure_waits_total",
-        "Times a connection read loop had to wait for an in-flight gate permit \
+        "Times a connection read loop had to wait for a plugin admission slot \
          before reading the next frame — i.e. HAProxy was backpressured. A rising \
-         rate means the hub is at capacity and shedding load back to HAProxy."
+         rate means a plugin is at its concurrency limit and load is held back in \
+         HAProxy."
     );
     describe_histogram!(
         "spoa_backpressure_wait_seconds",
-        "How long a connection read loop blocked waiting for an in-flight gate \
-         permit (observed only when the gate was full, so it is the wait tail, not \
-         a per-frame latency). This is the one segment of request latency added by \
-         the shared backpressure gate; a growing tail means the gate is the \
-         bottleneck. Pairs with spoa_backpressure_waits_total (the count)."
+        "How long a connection read loop blocked waiting for a plugin admission \
+         slot (observed only when a plugin was at its limit, so it is the wait tail, \
+         not a per-frame latency). Frames behind the waiting one on the same \
+         connection wait in the socket as well. Pairs with \
+         spoa_backpressure_waits_total (the count)."
     );
     describe_histogram!(
         "spoa_ack_flush_duration_seconds",
@@ -387,28 +382,21 @@ pub fn update_active_connections(count: u64) {
     gauge!("spoa_active_connections").set(count as f64);
 }
 
-/// Change the count of NOTIFY frames currently in flight (holding a shared
-/// in-flight gate permit). +1 when a frame starts processing, -1 when it ends.
+/// Change the count of NOTIFY frames currently in flight. +1 when a frame
+/// starts processing, -1 when it ends.
 pub fn record_inflight_delta(delta: f64) {
     gauge!("spoa_inflight_frames").increment(delta);
 }
 
-/// Publish the in-flight gate's capacity once at startup so operators can read
-/// saturation as `spoa_inflight_frames / spoa_inflight_gate_capacity`.
-pub fn set_inflight_gate_capacity(capacity: u64) {
-    #[allow(clippy::cast_precision_loss)]
-    gauge!("spoa_inflight_gate_capacity").set(capacity as f64);
-}
-
-/// Count one backpressure event: a read loop blocked waiting for an in-flight
-/// gate permit (the gate was full), so the peer was held off reading.
+/// Count one backpressure event: a read loop blocked waiting for a plugin
+/// admission slot (the plugin was at its limit), so the peer was held off reading.
 pub fn record_backpressure_wait() {
     counter!("spoa_backpressure_waits_total").increment(1);
 }
 
-/// Record how long a read loop blocked before it obtained an in-flight gate
-/// permit. Observed only on the backpressured path (the gate was full), so this
-/// is the wait-time tail — the one latency segment the shared gate adds.
+/// Record how long a read loop blocked before it obtained its frame's plugin
+/// admission slots. Observed only on the backpressured path, so this is the
+/// wait-time tail.
 pub fn record_backpressure_wait_seconds(duration: Duration) {
     histogram!("spoa_backpressure_wait_seconds").record(duration.as_secs_f64());
 }

@@ -100,6 +100,15 @@ impl PluginAdmission {
         }
     }
 
+    /// Return a slot. An adaptive limiter forgets it instead while a shrink is
+    /// pending, so the semaphore converges to its target.
+    pub(crate) fn release(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        match &self.adaptive {
+            Some(limiter) => limiter.release(permit),
+            None => drop(permit),
+        }
+    }
+
     /// Reserve one bounded queue slot. A compare-exchange loop prevents a
     /// burst from overshooting the configured cap.
     pub(crate) fn try_enter_queue(&self) -> bool {

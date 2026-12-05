@@ -14,6 +14,7 @@ use spop::{
 };
 
 use crate::{
+    frame_admission::FrameAdmission,
     metrics::PluginMetrics,
     registry::{ExecutionPlan, PluginAdmission, PluginRegistry},
 };
@@ -234,6 +235,18 @@ pub async fn dispatch_message(
     plan: &ExecutionPlan,
     registry: &PluginRegistry,
 ) -> DispatchResult {
+    dispatch_admitted_message(message, plan, registry, &mut FrameAdmission::none()).await
+}
+
+/// [`dispatch_message`] for a frame that already holds plugin slots: a plugin's
+/// first call runs on the slot its connection reserved (see
+/// [`crate::frame_admission`]) instead of being admitted again.
+pub async fn dispatch_admitted_message(
+    message: &Arc<SpoeMessage>,
+    plan: &ExecutionPlan,
+    registry: &PluginRegistry,
+    admission: &mut FrameAdmission,
+) -> DispatchResult {
     let (mut plugins_to_skip, cleaned_message) = extract_hub_args(message);
     // Own an `Arc` for the effective message: a refcount bump in the common
     // (no `hub.*` args) case, one allocation for the cleaned message otherwise.
@@ -287,6 +300,7 @@ pub async fn dispatch_message(
             &effective_message,
             extra_args.as_ref(),
             registry,
+            admission,
         )
         .await;
 
@@ -337,6 +351,7 @@ async fn execute_group(
     message: &Arc<SpoeMessage>,
     extra_args: Option<&ArgMap>,
     registry: &PluginRegistry,
+    admission: &mut FrameAdmission,
 ) -> SmallVec<[PluginOutcome; 1]> {
     // Merge extra args into a new message only for dependency data flow
     // (`extra_args` is `Some`). In the common case the caller's `Arc` is shared
@@ -347,14 +362,18 @@ async fn execute_group(
         None => Arc::clone(message),
     };
 
-    let call = |plugin_name: &str| {
+    let mut call = |plugin_name: &str| {
+        let reserved = admission.take(plugin_name);
         let Some(entry) = registry.get_plugin(plugin_name) else {
             tracing::error!(plugin = %plugin_name, "plugin not found in registry");
             return None;
         };
 
         let instance = Arc::clone(&entry.instance);
-        let admission = Arc::clone(&entry.admission);
+        let slot = PluginSlot {
+            admission: Arc::clone(&entry.admission),
+            reserved,
+        };
         let plugin_metrics = Arc::clone(&entry.metrics);
         let msg = Arc::clone(&base_msg);
         let timeout = entry.timeout;
@@ -364,7 +383,7 @@ async fn execute_group(
             name,
             instance,
             msg,
-            admission,
+            slot,
             plugin_metrics,
             timeout,
             group.len() == 1,
@@ -455,27 +474,41 @@ async fn admit_plugin(
     }
 }
 
+/// A call's plugin admission: the slot its frame reserved, if any, and the
+/// admission state that otherwise grants one (and takes it back).
+struct PluginSlot {
+    admission: Arc<PluginAdmission>,
+    reserved: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
 async fn execute_plugin(
     name: String,
     instance: Arc<crate::plugin::Plugin>,
     message: Arc<SpoeMessage>,
-    admission: Arc<PluginAdmission>,
+    slot: PluginSlot,
     plugin_metrics: Arc<PluginMetrics>,
     timeout: Duration,
     standalone: bool,
 ) -> PluginOutcome {
     let start = Instant::now();
     let deadline = start + timeout;
+    let PluginSlot {
+        admission,
+        reserved,
+    } = slot;
 
-    let permit = match admit_plugin(&name, &admission, &plugin_metrics, deadline).await {
-        Ok(permit) => permit,
-        Err(status) => {
-            return PluginOutcome {
-                name,
-                status,
-                result: None,
-            };
-        }
+    let permit = match reserved {
+        Some(permit) => permit,
+        None => match admit_plugin(&name, &admission, &plugin_metrics, deadline).await {
+            Ok(permit) => permit,
+            Err(status) => {
+                return PluginOutcome {
+                    name,
+                    status,
+                    result: None,
+                };
+            }
+        },
     };
 
     if Instant::now() >= deadline {
@@ -1045,7 +1078,10 @@ mod tests {
                         "delay".to_string(),
                         Arc::clone(&instance),
                         Arc::clone(&message),
-                        Arc::clone(&admission),
+                        PluginSlot {
+                            admission: Arc::clone(&admission),
+                            reserved: None,
+                        },
                         Arc::clone(&plugin_metrics),
                         timeout,
                         false,

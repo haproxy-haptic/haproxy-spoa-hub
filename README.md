@@ -173,8 +173,8 @@ message's execution plan still publishes a host-owned status: `ok`, `error`,
 | `messages` | array | yes | — | SPOE message names this plugin handles |
 | `depends_on` | array | no | `[]` | Plugin names that must complete before this one |
 | `timeout_ms` | integer | no | `default_timeout_ms` | Per-plugin timeout override |
-| `max_concurrency` | integer | no | available CPUs | Maximum simultaneously executing calls for this plugin. Timed-out calls keep occupying a slot until they actually return. |
-| `max_queue` | integer | no | `0` | Maximum calls waiting for a concurrency slot. Zero rejects excess work immediately. |
+| `max_concurrency` | integer | no | available CPUs | Maximum simultaneously executing calls for this plugin. Timed-out calls keep occupying a slot until they actually return. While a frame's first plugin is at this limit, its connection stops reading, so further frames wait in HAProxy. |
+| `max_queue` | integer | no | `0` | Maximum calls of a dependent plugin (`depends_on`) waiting for a concurrency slot. Zero rejects excess work immediately. |
 | `queue_timeout_ms` | integer | no | remaining `timeout_ms` | Maximum queue wait when `max_queue > 0`; the total call still cannot exceed `timeout_ms`. |
 | `params` | table | no | `{}` | Typed parameters passed to `init()` (supports nested tables, arrays, and all TOML types) |
 

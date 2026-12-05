@@ -141,22 +141,21 @@ async fn test_disconnect_drains_inflight_frames() {
     let _ = std::fs::remove_file(&socket_path);
 }
 
-/// The shared in-flight gate bounds total concurrency and backpressures.
+/// The plugin's admission limit bounds concurrency and backpressures.
 ///
-/// With a gate of 2 and the plugin's own ceiling well above that, four
-/// pipelined 50 ms frames must process at most two at a time — so they complete
-/// in ~2 waves (~100 ms), not ~50 ms (all four at once, no gate) and not
-/// ~200 ms (fully serial). This is what makes the read loop stop reading and
-/// backpressure HAProxy under load instead of overloading the hub.
+/// With a plugin limit of 2 and no queue, four pipelined 50 ms frames must
+/// process at most two at a time — so they complete in ~2 waves (~100 ms), not
+/// ~50 ms (all four at once) and not ~200 ms (fully serial) — and every one is
+/// served: the read loop stops reading and backpressures HAProxy instead of
+/// answering the excess `overloaded`.
 #[tokio::test]
-async fn test_inflight_gate_backpressures() {
+async fn test_plugin_limit_backpressures() {
     let socket_path = common::unique_sock("gate");
 
     let mut cfg = common::delay_config("delay", "check-gate", 2000);
-    cfg.max_concurrency = Some(32); // the plugin is not the limit; the gate is
+    cfg.max_concurrency = Some(2);
     let registry = common::build_registry(&[cfg]);
-    let (mut client, server) =
-        common::start_server_and_connect_gated(&socket_path, registry, 2).await;
+    let (mut client, server) = common::start_server_and_connect(&socket_path, registry).await;
 
     let args = HashMap::from([("delay_ms".to_string(), TypedData::UInt32(50))]);
     const N: u64 = 4;
@@ -171,7 +170,14 @@ async fn test_inflight_gate_backpressures() {
     client.flush().await.unwrap();
     let mut frame_ids = Vec::new();
     for _ in 0..N {
-        frame_ids.push(client.read_ack().await.unwrap().frame_id);
+        let ack = client.read_ack().await.unwrap();
+        assert!(
+            ack.find_var("delay.done").is_some(),
+            "frame {} must be served, got: {:?}",
+            ack.frame_id,
+            ack.actions
+        );
+        frame_ids.push(ack.frame_id);
     }
     let elapsed = start.elapsed();
 
@@ -182,39 +188,39 @@ async fn test_inflight_gate_backpressures() {
         "every frame must ack"
     );
 
-    // >= ~2 waves: a gate of 2 must have prevented all four running at once
+    // >= ~2 waves: a limit of 2 must have prevented all four running at once
     // (which would be ~50 ms). This is the backpressure taking effect.
     assert!(
         elapsed >= Duration::from_millis(80),
-        "gate=2 must limit concurrency to two (~2 waves), took {elapsed:?} (no backpressure?)"
+        "limit=2 must bound concurrency to two (~2 waves), took {elapsed:?} (no backpressure?)"
     );
     // ...but still ran two concurrently, so well under the ~200 ms serial time.
     assert!(
         elapsed < Duration::from_millis(190),
-        "gate=2 should still run two concurrently (< serial), took {elapsed:?}"
+        "limit=2 should still run two concurrently (< serial), took {elapsed:?}"
     );
 
     common::cleanup(client, server, Some(&socket_path)).await;
 }
 
 /// A HAPROXY-DISCONNECT arriving while the read loop is backpressured on a full
-/// gate must be acted on promptly, not stalled behind the permit wait.
+/// plugin must be acted on promptly, not stalled behind the slot wait.
 ///
-/// With a gate of 1, the first frame takes the permit and the rest back up. The
-/// loop, parked waiting for a permit, still watches the reader — so when the
-/// disconnect arrives it winds down instead of FIFO-processing every backed-up
-/// frame first. The already-running frame's ACK is still delivered; the
-/// backpressured frames are dropped. (Contrast test_disconnect_drains_inflight_
-/// frames, where a large gate means nothing is backpressured and all ACKs land.)
+/// With a plugin limit of 1, the first frame takes the slot and the rest back
+/// up. The loop, parked waiting for a slot, still watches the reader — so when
+/// the disconnect arrives it winds down instead of FIFO-processing every
+/// backed-up frame first. The already-running frame's ACK is still delivered;
+/// the backpressured frames are dropped. (Contrast test_disconnect_drains_
+/// inflight_frames, where a large limit means nothing is backpressured and all
+/// ACKs land.)
 #[tokio::test]
 async fn test_disconnect_while_backpressured_is_prompt() {
     let socket_path = common::unique_sock("bp-disconnect");
 
     let mut cfg = common::delay_config("delay", "check-bpd", 2000);
-    cfg.max_concurrency = Some(32); // the plugin is not the limit; the gate is
+    cfg.max_concurrency = Some(1);
     let registry = common::build_registry(&[cfg]);
-    let (mut client, server) =
-        common::start_server_and_connect_gated(&socket_path, registry, 1).await;
+    let (mut client, server) = common::start_server_and_connect(&socket_path, registry).await;
 
     let args = HashMap::from([("delay_ms".to_string(), TypedData::UInt32(80))]);
     const N: u64 = 5;
