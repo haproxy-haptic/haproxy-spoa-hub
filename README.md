@@ -163,6 +163,19 @@ message's execution plan still publishes a host-owned status: `ok`, `error`,
 |-------|------|----------|-------------|
 | `type` | string | yes | `"unix"` or `"tcp"` |
 | `address` | string | yes | Socket path or `host:port` |
+| `frame_deadline_ms` | integer | no | HAProxy's `timeout processing` for the SPOE agents using this listener. A NOTIFY frame older than this when it is due to run a plugin is not evaluated: the hub answers it with an ACK without actions and counts it in `spoa_messages_expired_total`. Unset or `0` evaluates every frame. |
+
+When plugins lack capacity, frames wait in the hub for a plugin slot. HAProxy
+stops waiting for a frame's ACK after `timeout processing` and lets the request
+continue without a verdict, discarding the late ACK. Without
+`frame_deadline_ms` the hub still evaluates such frames, and the plugin time
+they take delays the frames HAProxy is still waiting for, so those miss the
+timeout too. Set it to the same value as `timeout processing`. The age counts
+from when the hub read the frame off the socket, so time the frame spent in the
+socket buffers before that is not included, and the hub may still evaluate a
+few frames HAProxy has given up on. A plugin call that would end after the
+frame's deadline is cut off there; like a plugin timeout, the call itself keeps
+its concurrency slot until it returns.
 
 ### `[[plugins]]`
 
@@ -501,6 +514,7 @@ metrics_addr = "0.0.0.0:9090"
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `spoa_messages_total` | counter | `message` | Total SPOP messages processed |
+| `spoa_messages_expired_total` | counter | `message` | Messages not evaluated because their frame was older than the listener's `frame_deadline_ms`; not counted in `spoa_messages_total` |
 | `spoa_request_id_source_total` | counter | `source` | Where each message's correlation id came from: `adopted` (HAProxy sent a usable `req_id`), `generated` (none arrived), `rejected` (one arrived and failed validation — alert on this: the hub and the access log then name every request differently) |
 | `spoa_message_duration_seconds` | histogram | `message` | Per-message processing latency |
 | `spoa_active_connections` | gauge | — | Current active SPOP connections |

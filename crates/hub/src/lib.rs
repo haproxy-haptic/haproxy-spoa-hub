@@ -13,6 +13,7 @@ pub mod plugin_loader;
 pub mod plugin_log;
 pub mod plugin_metrics;
 pub mod plugin_workers;
+mod received_codec;
 pub mod registry;
 pub mod request_id;
 pub mod validate;

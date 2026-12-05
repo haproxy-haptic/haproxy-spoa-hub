@@ -50,6 +50,23 @@ pub struct ListenerConfig {
     #[serde(rename = "type")]
     pub listener_type: ListenerType,
     pub address: String,
+    /// How long `HAProxy` waits for a NOTIFY frame's ACK on this listener: its
+    /// `timeout processing`. A frame older than this when it is due to run a
+    /// plugin is not evaluated; it gets an ACK without actions, which `HAProxy`
+    /// discards anyway. Counts from when the hub reads the frame. Unset or 0
+    /// evaluates every frame.
+    #[serde(default)]
+    pub frame_deadline_ms: Option<u64>,
+}
+
+impl ListenerConfig {
+    /// The listener's frame deadline, `None` when disabled.
+    #[must_use]
+    pub fn frame_deadline(&self) -> Option<std::time::Duration> {
+        self.frame_deadline_ms
+            .filter(|&ms| ms > 0)
+            .map(std::time::Duration::from_millis)
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]

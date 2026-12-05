@@ -78,6 +78,16 @@ fn describe_metrics() {
          (e.g. `send-spoe-group` for a message dropped by an upstream \
          controller's transient render)."
     );
+    describe_counter!(
+        "spoa_messages_expired_total",
+        "NOTIFY messages the hub did not evaluate because their frame was older \
+         than the listener's frame_deadline_ms (HAProxy's `timeout processing`) \
+         when it was due to run a plugin. HAProxy had already stopped waiting, so \
+         the hub answered with an ACK without actions instead of spending plugin \
+         time on it. Labelled by message name. Not counted in spoa_messages_total. \
+         A rising rate means frames wait in the hub longer than HAProxy waits for \
+         them: the plugins lack capacity for the load."
+    );
     describe_histogram!(
         "spoa_message_duration_seconds",
         "Per-message processing latency in seconds"
@@ -280,6 +290,7 @@ impl PluginMetrics {
 pub struct MessageMetrics {
     pub duration: Histogram,
     pub total: Counter,
+    pub expired: Counter,
 }
 
 impl MessageMetrics {
@@ -289,6 +300,7 @@ impl MessageMetrics {
         Self {
             duration: histogram!("spoa_message_duration_seconds", "message" => message.to_owned()),
             total: counter!("spoa_messages_total", "message" => message.to_owned()),
+            expired: counter!("spoa_messages_expired_total", "message" => message.to_owned()),
         }
     }
 }
@@ -375,6 +387,13 @@ pub fn record_request_id_source(source: crate::request_id::Source) {
 
 pub fn record_message_unhandled(message: &str) {
     counter!("spoa_messages_unhandled_total", "message" => message.to_owned()).increment(1);
+}
+
+/// Record a NOTIFY message that was not evaluated because its frame passed the
+/// listener's `frame_deadline_ms`. Uncached fallback for messages the hub is not
+/// configured for; handled messages use [`MessageMetrics::expired`].
+pub fn record_message_expired(message: &str) {
+    counter!("spoa_messages_expired_total", "message" => message.to_owned()).increment(1);
 }
 
 pub fn update_active_connections(count: u64) {

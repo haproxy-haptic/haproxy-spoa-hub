@@ -29,6 +29,7 @@ async fn burst(name: &str, cfg: PluginConfig, frames: u64) -> (Vec<String>, Dura
     let listeners = vec![ListenerConfig {
         listener_type: ListenerType::Unix,
         address: socket_path.clone(),
+        frame_deadline_ms: None,
     }];
     let server = {
         let shutdown = shutdown.clone();
