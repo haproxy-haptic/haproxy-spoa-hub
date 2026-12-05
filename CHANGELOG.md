@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1-rc.8] - 2026-12-05
+
 ### Fixed
 
 - A burst of frames runs up to each plugin's own concurrency limit. A connection's read loop now reserves a slot of the plugins a NOTIFY frame starts with before it reads the next frame, instead of a permit of a process-wide gate sized to `available_parallelism()` (the node's cores in a container without a CPU limit). A call holds its slot for its wall time, which is several times its CPU time, so that gate filled while the CPU was mostly idle and the plugins had free slots; the burst waited in the socket until HAProxy's processing timeout and those requests got no verdict. Where a plugin's limit was below the core count, the gate let more frames through than the plugin admitted and they were answered `overloaded`. A plugin at its limit, fixed or adaptive, now backpressures HAProxy, for at most the plugin's `queue_timeout_ms` or `timeout_ms`, so a plugin whose calls hang can't stall a connection (#22).
