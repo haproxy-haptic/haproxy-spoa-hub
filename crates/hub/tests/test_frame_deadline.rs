@@ -59,12 +59,13 @@ fn counters(snapshotter: &Snapshotter, message: &str) -> (u64, u64) {
 }
 
 /// Pipeline `frames` frames that each sleep `delay_ms` on one connection to a
-/// listener with `frame_deadline_ms`, and return each ACK's `delay.__status` by
+/// listener with these deadlines, and return each ACK's `delay.__status` by
 /// frame id (`None` for an ACK without actions).
 async fn burst(
     name: &str,
     message: &str,
     frame_deadline_ms: Option<u64>,
+    frame_deadline_ms_by_message: HashMap<String, u64>,
     frames: u64,
     delay_ms: u32,
 ) -> Vec<Option<String>> {
@@ -77,6 +78,7 @@ async fn burst(
         listener_type: ListenerType::Unix,
         address: socket_path.clone(),
         frame_deadline_ms,
+        frame_deadline_ms_by_message,
     }];
     let server = {
         let shutdown = shutdown.clone();
@@ -133,7 +135,15 @@ async fn frame_deadline() {
 async fn frames_past_their_deadline_are_not_evaluated(snapshotter: &Snapshotter) {
     let message = "check-deadline";
     let start = Instant::now();
-    let statuses = burst("deadline", message, Some(150), FRAMES, DELAY_MS).await;
+    let statuses = burst(
+        "deadline",
+        message,
+        Some(150),
+        HashMap::new(),
+        FRAMES,
+        DELAY_MS,
+    )
+    .await;
     let elapsed = start.elapsed();
 
     // Frame 1 starts at once and frame 2 when frame 1 returns after 100 ms,
@@ -162,7 +172,15 @@ async fn frames_past_their_deadline_are_not_evaluated(snapshotter: &Snapshotter)
 
 async fn without_a_deadline_every_frame_is_evaluated(snapshotter: &Snapshotter) {
     let message = "check-no-deadline";
-    let statuses = burst("no-deadline", message, None, FRAMES, DELAY_MS).await;
+    let statuses = burst(
+        "no-deadline",
+        message,
+        None,
+        HashMap::new(),
+        FRAMES,
+        DELAY_MS,
+    )
+    .await;
 
     assert!(
         statuses.iter().all(|s| s.as_deref() == Some("ok")),
@@ -172,11 +190,13 @@ async fn without_a_deadline_every_frame_is_evaluated(snapshotter: &Snapshotter) 
 }
 
 /// A call that outlasts its frame's deadline is answered at the deadline, not
-/// at the plugin's 2 s timeout, and the frame counts as expired.
+/// at the plugin's 2 s timeout, and the frame counts as expired. The deadline
+/// comes from the message's entry, which overrides the listener's.
 async fn a_call_is_cut_off_at_the_frame_deadline(snapshotter: &Snapshotter) {
     let message = "check-cut-off";
+    let by_message = HashMap::from([(message.to_owned(), 50)]);
     let start = Instant::now();
-    let statuses = burst("cut-off", message, Some(50), 1, 300).await;
+    let statuses = burst("cut-off", message, Some(5000), by_message, 1, 300).await;
     let elapsed = start.elapsed();
 
     assert_eq!(statuses, [None], "the ACK carries no actions");

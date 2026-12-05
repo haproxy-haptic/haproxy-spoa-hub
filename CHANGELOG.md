@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `frame_deadline_ms` on `[[listeners]]`: set it to HAProxy's `timeout processing`, and a NOTIFY frame older than that when it is due to run a plugin is answered with an ACK without actions instead of being evaluated. HAProxy discards a late ACK, so frames that backed up behind a full plugin no longer take plugin time from the frames HAProxy still waits for and make them miss the timeout too. A frame's age counts from when the hub read it off the socket, and a plugin call is cut off at the frame's deadline. Unset or `0` keeps evaluating every frame (#24).
+- `frame_deadline_ms` on `[[listeners]]`: set it to HAProxy's `timeout processing`, and a NOTIFY frame older than that when it is due to run a plugin is answered with an ACK without actions instead of being evaluated. HAProxy discards a late ACK, so frames that backed up behind a full plugin no longer take plugin time from the frames HAProxy still waits for and make them miss the timeout too. A frame's age counts from when the hub read it off the socket, and a plugin call is cut off at the frame's deadline. `frame_deadline_ms_by_message` sets it per SPOE message, for agents with different processing timeouts that share a listener. Unset or `0` keeps evaluating every frame (#24).
 - The `spoa_messages_expired_total` counter, labelled by `message`, counts the messages not evaluated because their frame passed its deadline.
 
 ## [0.13.1-rc.8] - 2026-12-05

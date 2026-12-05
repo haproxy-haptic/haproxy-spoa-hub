@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use futures::{SinkExt, StreamExt, stream::SplitStream};
 use spop::{
@@ -25,7 +25,7 @@ use crate::{
         dispatch_admitted_message, spoe_value_into_typed_data, typed_data_to_spoe_value,
         var_scope_to_spop,
     },
-    frame_admission::FrameAdmission,
+    frame_admission::{FrameAdmission, FrameDeadlines},
     metrics,
     received_codec::{Received, ReceivedCodec},
     registry::{PluginRegistry, SharedRegistry},
@@ -64,14 +64,14 @@ impl Drop for InflightGuard {
 /// buffer fills, and the peer is backpressured — the excess queues in the peer's
 /// buffers (graceful) rather than being answered `overloaded`.
 ///
-/// `frame_deadline` is how long the peer waits for a NOTIFY frame's ACK
+/// `deadlines` say how long the peer waits for a NOTIFY frame's ACK
 /// (`HAProxy`'s `timeout processing`), counted from when the frame was read off
-/// the socket. A frame past it is answered without actions instead of being
-/// evaluated; `None` evaluates every frame.
+/// the socket. A frame past its deadline is answered without actions instead of
+/// being evaluated.
 pub async fn handle_connection<S>(
     stream: S,
     registry: SharedRegistry,
-    frame_deadline: Option<Duration>,
+    deadlines: Arc<FrameDeadlines>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -137,7 +137,9 @@ pub async fn handle_connection<S>(
                 // frame is dispatched against the registry snapshot its slots
                 // were taken from.
                 let snapshot = registry.load_full();
-                let deadline = frame_deadline.map(|d| tokio::time::Instant::from_std(at + d));
+                let deadline = deadlines
+                    .for_frame(frame.as_ref())
+                    .map(|d| tokio::time::Instant::from_std(at + d));
                 let mut admission = FrameAdmission::for_frame(frame.as_ref(), &snapshot, deadline);
                 match reserve_plugin_slots(&mut admission, &mut reader).await {
                     Reservation::Ready => {}

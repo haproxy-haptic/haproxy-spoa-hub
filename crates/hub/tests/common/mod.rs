@@ -63,7 +63,12 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let server = tokio::spawn(async move {
-        haproxy_spoa_hub::connection::handle_connection(server_stream.await, registry, None).await;
+        haproxy_spoa_hub::connection::handle_connection(
+            server_stream.await,
+            registry,
+            std::sync::Arc::default(),
+        )
+        .await;
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     let client = SpopClient::handshake(client_stream.await)

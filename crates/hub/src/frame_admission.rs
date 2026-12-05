@@ -28,12 +28,64 @@
 //! The wait for a slot ends there at the latest, and dispatch evaluates nothing
 //! for a frame past it.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use spop::{SpopFrame, frame::FramePayload};
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
 use crate::registry::{PluginAdmission, PluginRegistry};
+
+/// How long `HAProxy` waits for a frame's ACK: a listener's `frame_deadline_ms`
+/// and `frame_deadline_ms_by_message`.
+#[derive(Debug, Default)]
+pub struct FrameDeadlines {
+    default: Option<Duration>,
+    by_message: HashMap<String, Option<Duration>>,
+}
+
+fn enabled(ms: u64) -> Option<Duration> {
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+impl FrameDeadlines {
+    /// Deadlines from a listener's settings; 0 disables one.
+    #[must_use]
+    pub fn new(default_ms: Option<u64>, by_message_ms: &HashMap<String, u64>) -> Self {
+        Self {
+            default: default_ms.and_then(enabled),
+            by_message: by_message_ms
+                .iter()
+                .map(|(message, &ms)| (message.clone(), enabled(ms)))
+                .collect(),
+        }
+    }
+
+    /// How long `HAProxy` waits for `frame`: the longest of its messages'
+    /// deadlines, `None` when one of them has none.
+    #[must_use]
+    pub fn for_frame(&self, frame: &dyn SpopFrame) -> Option<Duration> {
+        if self.by_message.is_empty() {
+            return self.default;
+        }
+        let FramePayload::ListOfMessages(messages) = frame.payload() else {
+            return self.default;
+        };
+        let mut longest = None;
+        for message in messages {
+            let deadline = self
+                .by_message
+                .get(message.name())
+                .copied()
+                .unwrap_or(self.default)?;
+            longest = longest.max(Some(deadline));
+        }
+        longest.or(self.default)
+    }
+}
 
 /// The slots one frame holds. Dispatch takes each slot for the plugin's first
 /// call; slots left unused (a skipped plugin) are returned when this drops.
@@ -266,6 +318,34 @@ mod tests {
         assert!(started.elapsed() >= std::time::Duration::from_millis(90));
         assert!(waiting.take("a").is_none(), "no slot was granted");
         drop(hung);
+    }
+
+    #[test]
+    fn a_frame_s_deadline_is_the_longest_of_its_messages() {
+        let ms = Duration::from_millis;
+        let by_message = HashMap::from([
+            ("fast".to_owned(), 100),
+            ("slow".to_owned(), 300),
+            ("off".to_owned(), 0),
+        ]);
+        let deadlines = FrameDeadlines::new(Some(200), &by_message);
+        let of = |messages: &[&str]| deadlines.for_frame(notify(messages).as_ref());
+        assert_eq!(of(&["fast"]), Some(ms(100)));
+        assert_eq!(of(&["fast", "slow"]), Some(ms(300)));
+        assert_eq!(of(&["fast", "other"]), Some(ms(200)), "listener default");
+        assert_eq!(of(&["fast", "off"]), None, "0 disables it");
+
+        let only_default = FrameDeadlines::new(Some(200), &HashMap::new());
+        assert_eq!(
+            only_default.for_frame(notify(&["x"]).as_ref()),
+            Some(ms(200))
+        );
+        let by_message_only = FrameDeadlines::new(None, &by_message);
+        assert_eq!(by_message_only.for_frame(notify(&["other"]).as_ref()), None);
+        assert_eq!(
+            FrameDeadlines::default().for_frame(notify(&["fast"]).as_ref()),
+            None
+        );
     }
 
     /// A frame stops waiting for a slot at its deadline, before the plugin's

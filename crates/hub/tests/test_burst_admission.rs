@@ -30,6 +30,7 @@ async fn burst(name: &str, cfg: PluginConfig, frames: u64) -> (Vec<String>, Dura
         listener_type: ListenerType::Unix,
         address: socket_path.clone(),
         frame_deadline_ms: None,
+        frame_deadline_ms_by_message: HashMap::new(),
     }];
     let server = {
         let shutdown = shutdown.clone();

@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::{ListenerConfig, ListenerType},
     connection::handle_connection,
+    frame_admission::FrameDeadlines,
     metrics,
     registry::SharedRegistry,
 };
@@ -51,7 +52,7 @@ pub async fn start_listeners(
         let connections = Connections {
             registry,
             semaphore,
-            frame_deadline: config.frame_deadline(),
+            frame_deadlines: Arc::new(config.frame_deadlines()),
         };
         handles.push(tokio::spawn(async move {
             let result = match listener_type {
@@ -106,8 +107,8 @@ struct Connections {
     registry: SharedRegistry,
     /// The global connection limit, shared by all listeners.
     semaphore: Option<Arc<Semaphore>>,
-    /// The listener's `frame_deadline_ms`.
-    frame_deadline: Option<Duration>,
+    /// The listener's `frame_deadline_ms` settings.
+    frame_deadlines: Arc<FrameDeadlines>,
 }
 
 /// Spawn a connection handler with semaphore-gated concurrency and metrics tracking.
@@ -120,7 +121,7 @@ where
 
     let registry = Arc::clone(&connections.registry);
     let permit = connections.semaphore.clone();
-    let frame_deadline = connections.frame_deadline;
+    let frame_deadlines = Arc::clone(&connections.frame_deadlines);
     tokio::spawn(async move {
         let _permit = match permit {
             // A closed semaphore means the hub is shutting down: abandon this
@@ -136,7 +137,7 @@ where
             }
             None => None,
         };
-        handle_connection(stream, registry, frame_deadline).await;
+        handle_connection(stream, registry, frame_deadlines).await;
         let count = ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed) - 1;
         metrics::update_active_connections(count);
     });
