@@ -10,23 +10,25 @@ use spop::{
     frames::{Ack, AgentDisconnect, AgentHello, FrameCapabilities},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Mutex, mpsc};
 use tokio_util::codec::Framed;
 use tracing::Instrument;
 
 use haproxy_spoa_hub_plugin_api::SpoeMessage;
 
 /// Buffer depth for the per-connection ACK writer channel. Completed ACKs queue
-/// here until the writer drains them; the shared in-flight gate bounds how many
-/// can be outstanding, so this only needs headroom for a burst.
+/// here until the writer drains them; the plugins' admission limits bound how
+/// many can be outstanding, so this only needs headroom for a burst.
 const ACK_CHANNEL_CAP: usize = 256;
 
 use crate::{
     dispatch::{
-        dispatch_message, spoe_value_into_typed_data, typed_data_to_spoe_value, var_scope_to_spop,
+        dispatch_admitted_message, spoe_value_into_typed_data, typed_data_to_spoe_value,
+        var_scope_to_spop,
     },
+    frame_admission::FrameAdmission,
     metrics,
-    registry::SharedRegistry,
+    registry::{PluginRegistry, SharedRegistry},
     request_id,
 };
 
@@ -56,14 +58,12 @@ impl Drop for InflightGuard {
 /// a registry swap (e.g., on SIGHUP) is picked up on the next message
 /// without interrupting the connection.
 ///
-/// `inflight` is a **process-wide** gate shared by every connection. The read
-/// loop takes one permit per NOTIFY frame before spawning its processing task
-/// and holds it until the task completes, so the total number of frames in
-/// flight across the whole hub is bounded by the gate's capacity. When the gate
-/// is full the loop stops reading, the socket buffer fills, and the peer is
-/// backpressured — the excess queues in the peer's buffers (graceful) rather
-/// than flooding the hub's admission queues (which would overload).
-pub async fn handle_connection<S>(stream: S, registry: SharedRegistry, inflight: Arc<Semaphore>)
+/// Before spawning a NOTIFY frame's processing task the read loop reserves a
+/// slot of each plugin the frame starts with (see [`crate::frame_admission`]).
+/// When a plugin is at its admission limit the loop stops reading, the socket
+/// buffer fills, and the peer is backpressured — the excess queues in the peer's
+/// buffers (graceful) rather than being answered `overloaded`.
+pub async fn handle_connection<S>(stream: S, registry: SharedRegistry)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -97,7 +97,7 @@ where
     let (ack_tx, writer) = spawn_ack_writer(sink);
 
     let mut disconnecting = false;
-    // One-frame look-ahead. While backpressured on the in-flight gate we still
+    // One-frame look-ahead. While backpressured on a plugin's admission we still
     // poll the reader so a HAPROXY-DISCONNECT or a connection close is acted on
     // immediately instead of stalling behind the permit wait. Holding at most
     // one frame keeps this from reading far ahead, which would defeat the
@@ -124,26 +124,28 @@ where
                 break;
             }
             FrameType::Notify => {
-                // Take a shared in-flight permit before spawning (backpressure
-                // and disconnect handling live in `acquire_inflight_permit`).
-                let permit = match acquire_inflight_permit(&inflight, &mut reader).await {
-                    PermitAcquisition::Ready(permit) => permit,
-                    PermitAcquisition::ReadyWithPending(permit, held) => {
+                // Reserve the frame's plugin slots before spawning (backpressure
+                // and disconnect handling live in `reserve_plugin_slots`). The
+                // frame is dispatched against the registry snapshot its slots
+                // were taken from.
+                let snapshot = registry.load_full();
+                let mut admission = FrameAdmission::for_frame(frame.as_ref(), &snapshot);
+                match reserve_plugin_slots(&mut admission, &mut reader).await {
+                    Reservation::Ready => {}
+                    Reservation::ReadyWithPending(held) => {
                         // A NOTIFY arrived while we waited: process it next.
                         pending = Some(held);
-                        permit
                     }
-                    PermitAcquisition::Disconnect => {
+                    Reservation::Disconnect => {
                         disconnecting = true;
                         break;
                     }
-                    PermitAcquisition::Stop => break,
-                };
-                let registry = registry.clone();
+                    Reservation::Stop => break,
+                }
                 let ack_tx = ack_tx.clone();
                 tokio::spawn(crate::frame_execution::run(async move {
-                    let inflight = (permit, InflightGuard::new());
-                    let ack = handle_notify_frame(frame, &registry).await;
+                    let inflight = InflightGuard::new();
+                    let ack = handle_notify_frame(frame, &snapshot, admission).await;
                     ack_tx.send(Box::new(ack), inflight).await;
                 }));
             }
@@ -172,72 +174,67 @@ where
     }
 }
 
-/// Outcome of taking a shared in-flight permit for a NOTIFY frame while staying
-/// responsive to a disconnect/close that arrives while backpressured.
-enum PermitAcquisition {
-    /// A permit was obtained; process the current frame.
-    Ready(OwnedSemaphorePermit),
-    /// A permit was obtained and a NOTIFY frame arrived while waiting — the
-    /// caller holds it for the next iteration (one-frame look-ahead).
-    ReadyWithPending(OwnedSemaphorePermit, Box<dyn SpopFrame>),
+/// Outcome of reserving a NOTIFY frame's plugin slots while staying responsive
+/// to a disconnect/close that arrives while backpressured.
+enum Reservation {
+    /// Every slot is held; process the current frame.
+    Ready,
+    /// Every slot is held and a NOTIFY frame arrived while waiting — the caller
+    /// holds it for the next iteration (one-frame look-ahead).
+    ReadyWithPending(Box<dyn SpopFrame>),
     /// `HAProxy` sent a clean disconnect while we were backpressured.
     Disconnect,
-    /// The connection closed or the gate shut down; stop the read loop.
+    /// The connection closed; stop the read loop.
     Stop,
 }
 
-/// Acquire one shared in-flight permit for a NOTIFY frame.
+/// Reserve the plugin slots a NOTIFY frame needs.
 ///
-/// Fast path: a permit is available and returned immediately. Slow path (the
-/// gate is full): the read loop is backpressured, so we `select!` the permit
-/// against the reader — a HAPROXY-DISCONNECT or connection close is acted on
-/// immediately instead of stalling behind the permit wait, and a NOTIFY that
-/// arrives meanwhile is held one deep. `biased` makes a ready permit always win,
-/// preserving the backpressure. The wait-time tail is recorded on the slow path.
-async fn acquire_inflight_permit<S>(
-    inflight: &Arc<Semaphore>,
+/// Fast path: every slot is free and taken immediately. Slow path (a plugin is
+/// at its admission limit): the read loop is backpressured, so we `select!` the
+/// reservation against the reader — a HAPROXY-DISCONNECT or connection close is
+/// acted on immediately instead of stalling behind the wait, and a NOTIFY that
+/// arrives meanwhile is held one deep. `biased` makes a completed reservation
+/// always win, preserving the backpressure. The wait-time tail is recorded on
+/// the slow path.
+async fn reserve_plugin_slots<S>(
+    admission: &mut FrameAdmission,
     reader: &mut SplitStream<Framed<S, SpopCodec>>,
-) -> PermitAcquisition
+) -> Reservation
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    match Arc::clone(inflight).try_acquire_owned() {
-        Ok(permit) => return PermitAcquisition::Ready(permit),
-        Err(tokio::sync::TryAcquireError::Closed) => return PermitAcquisition::Stop,
-        Err(tokio::sync::TryAcquireError::NoPermits) => {}
+    if admission.try_reserve() {
+        return Reservation::Ready;
     }
 
     metrics::record_backpressure_wait();
     let wait_start = Instant::now();
-    tokio::select! {
+    let next = tokio::select! {
         biased;
-        permit = Arc::clone(inflight).acquire_owned() => match permit {
-            Ok(permit) => {
-                metrics::record_backpressure_wait_seconds(wait_start.elapsed());
-                PermitAcquisition::Ready(permit)
-            }
-            Err(_) => PermitAcquisition::Stop, // gate closed: shutting down
-        },
-        next = reader.next() => match next {
-            None => PermitAcquisition::Stop, // connection closed
-            Some(Err(e)) => {
-                tracing::error!(error = %e, "error reading frame while backpressured");
-                PermitAcquisition::Stop
-            }
-            Some(Ok(f)) if f.frame_type() == &FrameType::HaproxyDisconnect => {
-                tracing::debug!("HAProxy disconnected (while backpressured)");
-                PermitAcquisition::Disconnect
-            }
-            // A NOTIFY arrived while we waited: block for the current frame's
-            // permit and hand the new frame back to hold one deep.
-            Some(Ok(f)) => match Arc::clone(inflight).acquire_owned().await {
-                Ok(permit) => {
-                    metrics::record_backpressure_wait_seconds(wait_start.elapsed());
-                    PermitAcquisition::ReadyWithPending(permit, f)
-                }
-                Err(_) => PermitAcquisition::Stop,
-            },
-        },
+        () = admission.reserve() => {
+            metrics::record_backpressure_wait_seconds(wait_start.elapsed());
+            return Reservation::Ready;
+        }
+        next = reader.next() => next,
+    };
+    match next {
+        None => Reservation::Stop, // connection closed
+        Some(Err(e)) => {
+            tracing::error!(error = %e, "error reading frame while backpressured");
+            Reservation::Stop
+        }
+        Some(Ok(f)) if f.frame_type() == &FrameType::HaproxyDisconnect => {
+            tracing::debug!("HAProxy disconnected (while backpressured)");
+            Reservation::Disconnect
+        }
+        // A NOTIFY arrived while we waited: finish the current frame's
+        // reservation and hand the new frame back to hold one deep.
+        Some(Ok(f)) => {
+            admission.reserve().await;
+            metrics::record_backpressure_wait_seconds(wait_start.elapsed());
+            Reservation::ReadyWithPending(f)
+        }
     }
 }
 
@@ -315,13 +312,13 @@ impl<S> AckWriter<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    async fn send(self: Arc<Self>, ack: AckFrame, inflight: (OwnedSemaphorePermit, InflightGuard)) {
+    async fn send(self: Arc<Self>, ack: AckFrame, inflight: InflightGuard) {
         // Only the reader and this frame own the writer on an idle connection.
         // Backlogged and pipelined ACKs use the batching queue.
         if Arc::strong_count(&self) <= 2 && self.queue.capacity() == ACK_CHANNEL_CAP {
             if let Ok(mut sink) = self.sink.try_lock() {
                 // A slow peer may delay flush. It owns only this connection's
-                // sink; other connections can use the process-wide frame slot.
+                // sink, so the frame no longer counts as in flight.
                 drop(inflight);
                 if let Some(writer) = sink.as_mut() {
                     if let Err(e) = write_ack_batch(writer, ack, None).await {
@@ -386,7 +383,11 @@ async fn write_ack_batch<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
 /// Process a single NOTIFY frame: dispatch each message to its plugins
 /// and build the ACK response with all collected variables.
-async fn handle_notify_frame(frame: Box<dyn SpopFrame>, registry: &SharedRegistry) -> Ack {
+async fn handle_notify_frame(
+    frame: Box<dyn SpopFrame>,
+    current_registry: &Arc<PluginRegistry>,
+    mut admission: FrameAdmission,
+) -> Ack {
     let metadata = frame.metadata();
     let mut ack = Ack::new(metadata.stream_id, metadata.frame_id);
 
@@ -395,10 +396,9 @@ async fn handle_notify_frame(frame: Box<dyn SpopFrame>, registry: &SharedRegistr
         return ack;
     };
 
-    // Load current registry snapshot for this NOTIFY frame.
-    // load_full() returns Arc<PluginRegistry> directly, keeping
-    // the snapshot alive for the duration of this frame's processing.
-    let current_registry = registry.load_full();
+    // `current_registry` is the snapshot the read loop reserved this frame's
+    // plugin slots from; holding it keeps that registry alive (and visible to a
+    // reload's quiesce phase) for the duration of this frame's processing.
 
     for msg in messages {
         let start = Instant::now();
@@ -449,9 +449,10 @@ async fn handle_notify_frame(frame: Box<dyn SpopFrame>, registry: &SharedRegistr
             // .instrument() rather than span.enter(): this future is awaited, and a
             // synchronous span guard held across an await stays entered while the
             // task is suspended, attributing other tasks' events to this request.
-            let result = dispatch_message(&spoe_msg, plan, &current_registry)
-                .instrument(span)
-                .await;
+            let result =
+                dispatch_admitted_message(&spoe_msg, plan, current_registry, &mut admission)
+                    .instrument(span)
+                    .await;
 
             // Add all variables to the ACK response
             ack.actions
