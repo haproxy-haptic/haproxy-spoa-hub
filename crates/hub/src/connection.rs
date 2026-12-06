@@ -35,6 +35,7 @@ use crate::{
         var_scope_to_spop,
     },
     frame_admission::{FrameAdmission, FrameDeadlines},
+    frame_timing::{self, FrameTiming},
     metrics,
     received_codec::{Received, ReceivedCodec},
     registry::{PluginRegistry, SharedRegistry},
@@ -141,6 +142,7 @@ pub async fn handle_connection<S>(
                 // The frame is dispatched against the registry snapshot its
                 // slots are taken from.
                 let snapshot = registry.load_full();
+                let timing = FrameTiming::received(frame.as_ref(), at, &snapshot);
                 let deadline = deadlines
                     .for_frame(frame.as_ref())
                     .map(|d| tokio::time::Instant::from_std(at + d));
@@ -174,7 +176,7 @@ pub async fn handle_connection<S>(
                     };
                     let inflight = InflightGuard::new();
                     let ack = handle_notify_frame(frame, &snapshot, admission).await;
-                    ack_tx.send(Box::new(ack), inflight).await;
+                    ack_tx.send(Reply::new(ack, timing), inflight).await;
                 }));
             }
             other => {
@@ -295,18 +297,33 @@ where
 
 type AckFrame = Box<dyn SpopFrame>;
 
+/// An ACK on its way to the socket, with the frame's start in `HAProxy`.
+struct Reply {
+    frame: AckFrame,
+    timing: Option<FrameTiming>,
+}
+
+impl Reply {
+    fn new(ack: Ack, timing: Option<FrameTiming>) -> Self {
+        Self {
+            frame: Box::new(ack),
+            timing,
+        }
+    }
+}
+
 type WriteHalf<S> = futures::stream::SplitSink<Framed<S, ReceivedCodec>, AckFrame>;
 
 struct AckWriter<S> {
     sink: Arc<Mutex<Option<WriteHalf<S>>>>,
-    queue: mpsc::Sender<AckFrame>,
+    queue: mpsc::Sender<Reply>,
 }
 
 impl<S> AckWriter<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    async fn send(self: Arc<Self>, ack: AckFrame, inflight: InflightGuard) {
+    async fn send(self: Arc<Self>, ack: Reply, inflight: InflightGuard) {
         // Only the reader and this frame own the writer on an idle connection.
         // Backlogged and pipelined ACKs use the batching queue.
         if Arc::strong_count(&self) <= 2
@@ -359,20 +376,26 @@ where
 
 async fn write_ack_batch<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     sink: &mut WriteHalf<S>,
-    frame: AckFrame,
-    queued: Option<&mut mpsc::Receiver<AckFrame>>,
+    reply: Reply,
+    queued: Option<&mut mpsc::Receiver<Reply>>,
 ) -> std::io::Result<()> {
-    sink.feed(frame).await?;
+    let mut timings = Vec::new();
+    let mut feed = |reply: Reply| {
+        timings.extend(reply.timing);
+        reply.frame
+    };
+    sink.feed(feed(reply)).await?;
     let mut batch_size = 1;
     if let Some(rx) = queued {
-        while let Ok(frame) = rx.try_recv() {
-            sink.feed(frame).await?;
+        while let Ok(reply) = rx.try_recv() {
+            sink.feed(feed(reply)).await?;
             batch_size += 1;
         }
     }
     let start = Instant::now();
     sink.flush().await?;
     metrics::record_ack_flush(batch_size, start.elapsed());
+    timings.into_iter().for_each(FrameTiming::replied);
     Ok(())
 }
 
@@ -412,6 +435,7 @@ async fn handle_notify_frame(
         // Convert spop message args to our SpoeMessage type
         let mut args = msg
             .args()
+            .filter(|(key, _)| *key != frame_timing::STARTED_ARG)
             .map(|(key, value)| (key.into(), typed_data_to_spoe_value(value)))
             .collect();
 
