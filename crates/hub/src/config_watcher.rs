@@ -77,8 +77,13 @@ pub fn spawn(
 /// react to any kind of modification — content writes, atomic renames
 /// (`Modify(Name(_))`), creates from `renameio`'s "write tmp, then move
 /// over" pattern. We deliberately ignore `Access` events (no content
-/// change) and `Other` (unspecified, often metadata).
+/// change) and `Other` (unspecified, often metadata). A rescan request
+/// (events were lost, e.g. inotify queue overflow) always fires, since the
+/// lost events may have changed the config; it often carries no paths.
 fn event_targets_path(event: &Event, target: &Path) -> bool {
+    if event.need_rescan() {
+        return true;
+    }
     let touches_target = event.paths.iter().any(|p| {
         // The watcher reports paths relative to whatever was watched.
         // We canonicalize the target at watch-setup time but events
@@ -145,6 +150,17 @@ mod tests {
             &["/tmp/something-else.toml"],
         );
         assert!(!event_targets_path(
+            &e,
+            &PathBuf::from("/tmp/spoa-hub-config.toml")
+        ));
+    }
+
+    #[test]
+    fn rescan_event_fires_without_paths() {
+        // inotify queue overflow drops events and reports a rescan, often
+        // without paths; the config may have changed in the lost events.
+        let e = evt(EventKind::Other, &[]).set_flag(notify::event::Flag::Rescan);
+        assert!(event_targets_path(
             &e,
             &PathBuf::from("/tmp/spoa-hub-config.toml")
         ));

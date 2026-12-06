@@ -143,16 +143,16 @@ fn extract_hub_args(message: &SpoeMessage) -> (HashSet<String>, Option<SpoeMessa
         has_hub_args = true;
 
         // All hub.* args consumed regardless of whether they're recognized
-        if suffix == "skip_plugins" {
-            if let SpoeValue::String(s) = value {
-                plugins_to_skip = s
-                    .as_str()
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(Into::into)
-                    .collect();
-            }
+        if suffix == "skip_plugins"
+            && let SpoeValue::String(s) = value
+        {
+            plugins_to_skip = s
+                .as_str()
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(Into::into)
+                .collect();
         }
     }
 
