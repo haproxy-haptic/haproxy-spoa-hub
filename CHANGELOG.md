@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1-rc.11] - 2026-12-06
+
 ### Added
 
 - `spoa_frame_receive_delay_seconds` and `spoa_frame_reply_delay_seconds` histograms, labelled by `message`: how long a frame took from HAProxy starting to process its message until the hub read it, and until the hub flushed its ACK. HAProxy's `timeout processing` starts before it has a connection to the hub, so connection setup and queueing in HAProxy count against it while the hub's own latency metrics and frame deadlines start at the read; these show the part the hub never saw. Recorded for messages that carry the new `hub.started_us` argument (`hub.started_us=date(0,us)`), which, like every `hub.*` argument, plugins never see. Measurement only: frame deadlines still count from the read.
