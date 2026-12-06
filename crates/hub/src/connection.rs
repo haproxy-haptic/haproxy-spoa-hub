@@ -412,12 +412,14 @@ async fn handle_notify_frame(
     // reload's quiesce phase) for the duration of this frame's processing.
 
     // Once the frame passes its deadline HAProxy discards its ACK, so the rest
-    // of its messages are not evaluated and the ACK carries no actions.
+    // of its handled messages are not evaluated and the ACK carries no actions.
+    // A message no plugin handles is still reported as unhandled.
     let mut expired = false;
     for msg in messages {
         let start = Instant::now();
         let msg_name = msg.name();
-        if expired || admission.expired() {
+        let plan = current_registry.plan_for_message(msg_name);
+        if plan.is_some() && (expired || admission.expired()) {
             expired = true;
             record_message_expired(current_registry, msg_name);
             continue;
@@ -463,8 +465,7 @@ async fn handle_notify_frame(
             req_id = %request_id,
         );
 
-        // Look up execution plan for this message
-        if let Some(plan) = current_registry.plan_for_message(msg_name) {
+        if let Some(plan) = plan {
             // .instrument() rather than span.enter(): this future is awaited, and a
             // synchronous span guard held across an await stays entered while the
             // task is suspended, attributing other tasks' events to this request.
@@ -548,5 +549,76 @@ fn record_message_expired(registry: &PluginRegistry, message: &str) {
     match registry.message_metrics(message) {
         Some(m) => m.expired.increment(1),
         None => metrics::record_message_expired(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{load_test_plugins, plugin_config};
+    use ::metrics::{Key, Label};
+    use metrics_util::{
+        CompositeKey, MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
+    use spop::{
+        frame::{FrameFlags, Message, Metadata},
+        frames::notify::NotifyFrame,
+        types::TypedData,
+    };
+
+    /// A frame past its deadline counts its handled messages as expired and
+    /// still reports a message no plugin handles as unhandled.
+    #[test]
+    fn past_the_deadline_unhandled_messages_stay_unhandled() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        ::metrics::with_local_recorder(&recorder, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let noop = plugin_config("noop", "libnoop_plugin.so", &["handled"], 100);
+                let registry =
+                    Arc::new(PluginRegistry::build(load_test_plugins(&[noop], 100)).unwrap());
+                let frame: Box<dyn SpopFrame> = Box::new(NotifyFrame {
+                    metadata: Metadata {
+                        flags: FrameFlags::new(true, false),
+                        stream_id: 1,
+                        frame_id: 1,
+                    },
+                    messages: ["handled", "ghost"]
+                        .iter()
+                        .map(|name| Message::new(name, std::iter::empty::<(&str, TypedData)>()))
+                        .collect(),
+                });
+                let passed = Some(tokio::time::Instant::now());
+                let admission = FrameAdmission::for_frame(frame.as_ref(), &registry, passed);
+                let ack = handle_notify_frame(frame, &registry, admission).await;
+                assert!(ack.actions.is_empty(), "the ACK carries no actions");
+            });
+        });
+
+        let counts: Vec<_> = snapshotter.snapshot().into_vec();
+        let counter = |name: &str, message: &str| {
+            let want = CompositeKey::new(
+                MetricKind::Counter,
+                Key::from_parts(
+                    name.to_owned(),
+                    vec![Label::new("message", message.to_owned())],
+                ),
+            );
+            counts
+                .iter()
+                .find_map(|(key, _, _, value)| match value {
+                    DebugValue::Counter(n) if *key == want => Some(*n),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(counter("spoa_messages_expired_total", "handled"), 1);
+        assert_eq!(counter("spoa_messages_unhandled_total", "ghost"), 1);
+        assert_eq!(counter("spoa_messages_expired_total", "ghost"), 0);
     }
 }
