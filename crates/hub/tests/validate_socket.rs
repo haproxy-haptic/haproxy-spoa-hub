@@ -153,8 +153,8 @@ async fn valid_config_returns_valid() {
         };
         let response = round_trip(&socket_path, &request).await;
         assert_eq!(response.result, ValidationResult::Valid);
-        assert!(response.warnings.is_empty());
-        assert!(response.errors.is_empty());
+        assert!(response.warnings.is_empty(), "{:?}", response.warnings);
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
     })
     .await;
 }
@@ -176,7 +176,7 @@ async fn warn_flag_yields_warning() {
         assert_eq!(response.warnings.len(), 1);
         assert_eq!(response.warnings[0].path, "config.toml");
         assert_eq!(response.warnings[0].message, "warn flag was set");
-        assert!(response.errors.is_empty());
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
     })
     .await;
 }

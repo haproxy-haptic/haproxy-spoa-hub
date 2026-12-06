@@ -545,10 +545,11 @@ mod stateful_macro_tests {
             &mut self,
             context: &PluginContext,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.value = context
+            let value = context
                 .get_config("value")
                 .and_then(ConfigValue::as_integer)
-                .unwrap_or(1) as i32;
+                .unwrap_or(1);
+            self.value = i32::try_from(value)?;
             Ok(())
         }
 

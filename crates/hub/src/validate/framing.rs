@@ -266,6 +266,6 @@ mod tests {
         let (mut a, mut b) = duplex(64);
         write_frame(&mut a, b"", 1024).await.unwrap();
         let received = read_frame(&mut b, 1024).await.unwrap();
-        assert!(received.is_empty());
+        assert!(received.is_empty(), "{received:?}");
     }
 }

@@ -41,7 +41,7 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// transparently. 60 seconds matches typical HTTP keep-alive defaults
 /// and is well below most operating-system file-descriptor pressure
 /// thresholds.
-pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Configuration for the validator socket server.
 #[derive(Debug, Clone)]

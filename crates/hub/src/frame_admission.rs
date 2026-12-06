@@ -272,7 +272,8 @@ mod tests {
             ["a"],
             "only the first message with a plan"
         );
-        assert!(reserved(&["unknown"]).is_empty());
+        let unreserved = reserved(&["unknown"]);
+        assert!(unreserved.is_empty(), "{unreserved:?}");
     }
 
     #[tokio::test]

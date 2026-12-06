@@ -18,7 +18,7 @@ defaults:
 
 env:
   # renovate: datasource=docker depName=rust
-  RUST_VERSION: "1.94"
+  RUST_VERSION: "1.100"
   # renovate: datasource=github-releases depName=EmbarkStudios/cargo-deny
   CARGO_DENY_VERSION: "0.22.2"
   # renovate: datasource=github-releases depName=nextest-rs/nextest
@@ -76,7 +76,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup component add clippy
-      - run: cargo clippy --workspace -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   deny:
     needs: versions

@@ -11,7 +11,7 @@ fmt:
 
 lint:
 	cargo fmt -- --check
-	cargo clippy --workspace -- -D warnings
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 check: lint test
 

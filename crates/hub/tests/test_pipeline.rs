@@ -9,7 +9,7 @@ use spop::types::TypedData;
 
 /// Connection-level pipelining regression test.
 ///
-/// The hub advertises the SPOP `pipelining` capability, so HAProxy streams
+/// The hub advertises the SPOP `pipelining` capability, so `HAProxy` streams
 /// many NOTIFY frames on one connection without waiting for each ACK. Those
 /// frames must be processed CONCURRENTLY. A serial per-connection loop (read →
 /// await dispatch → ACK → read next) processes them one at a time, so N frames
@@ -20,6 +20,7 @@ use spop::types::TypedData;
 /// connection loop, not per-plugin serialization.
 #[tokio::test]
 async fn test_pipelined_frames_process_concurrently() {
+    const N: u64 = 6;
     let socket_path = common::unique_sock("pipeline");
 
     let mut cfg = common::delay_config("delay", "check-pipeline", 2000);
@@ -28,7 +29,6 @@ async fn test_pipelined_frames_process_concurrently() {
     let (mut client, server) = common::start_server_and_connect(&socket_path, registry).await;
 
     let args = HashMap::from([("delay_ms".to_string(), TypedData::UInt32(50))]);
-    const N: u64 = 6;
 
     let start = Instant::now();
 
@@ -87,6 +87,7 @@ async fn test_pipelined_frames_process_concurrently() {
 /// arrive (in any order), and the server task must return without panicking.
 #[tokio::test]
 async fn test_disconnect_drains_inflight_frames() {
+    const N: u64 = 4;
     let socket_path = common::unique_sock("disconnect-pipeline");
 
     let mut cfg = common::delay_config("delay", "check-disc", 2000);
@@ -96,7 +97,6 @@ async fn test_disconnect_drains_inflight_frames() {
 
     // Pipeline several slow frames, then disconnect before any can finish.
     let args = HashMap::from([("delay_ms".to_string(), TypedData::UInt32(80))]);
-    const N: u64 = 4;
     for i in 1..=N {
         client
             .write_notify(i, i, "check-disc", &args)
@@ -149,6 +149,7 @@ async fn test_disconnect_drains_inflight_frames() {
 /// served: the excess waits for a slot instead of being answered `overloaded`.
 #[tokio::test]
 async fn test_plugin_limit_bounds_concurrency() {
+    const N: u64 = 4;
     let socket_path = common::unique_sock("gate");
 
     let mut cfg = common::delay_config("delay", "check-gate", 2000);
@@ -157,7 +158,6 @@ async fn test_plugin_limit_bounds_concurrency() {
     let (mut client, server) = common::start_server_and_connect(&socket_path, registry).await;
 
     let args = HashMap::from([("delay_ms".to_string(), TypedData::UInt32(50))]);
-    const N: u64 = 4;
 
     let start = Instant::now();
     for i in 1..=N {
@@ -209,10 +209,11 @@ async fn test_plugin_limit_bounds_concurrency() {
 /// The read loop keeps reading, so when the disconnect arrives it winds down
 /// instead of processing every waiting frame first. The already-running
 /// frame's ACK is still delivered; the waiting frames are dropped. (Contrast
-/// test_disconnect_drains_inflight_frames, where a large limit means nothing
+/// `test_disconnect_drains_inflight_frames`, where a large limit means nothing
 /// waits and all ACKs land.)
 #[tokio::test]
 async fn test_disconnect_while_frames_wait_is_prompt() {
+    const N: u64 = 5;
     let socket_path = common::unique_sock("bp-disconnect");
 
     let mut cfg = common::delay_config("delay", "check-bpd", 2000);
@@ -221,7 +222,6 @@ async fn test_disconnect_while_frames_wait_is_prompt() {
     let (mut client, server) = common::start_server_and_connect(&socket_path, registry).await;
 
     let args = HashMap::from([("delay_ms".to_string(), TypedData::UInt32(80))]);
-    const N: u64 = 5;
     for i in 1..=N {
         client.write_notify(i, i, "check-bpd", &args).await.unwrap();
     }
@@ -229,7 +229,7 @@ async fn test_disconnect_while_frames_wait_is_prompt() {
     client.disconnect().await.unwrap();
 
     // Read ACKs until the server sends AGENT-DISCONNECT / closes.
-    let mut acks = 0usize;
+    let mut acks = 0u64;
     while client.read_ack().await.is_ok() {
         acks += 1;
     }
@@ -242,7 +242,7 @@ async fn test_disconnect_while_frames_wait_is_prompt() {
     // ...but the disconnect arrived while the rest waited, so they were
     // dropped rather than processed in order (which would yield N acks).
     assert!(
-        acks < N as usize,
+        acks < N,
         "waiting frames must be dropped on disconnect, got {acks}/{N} acks (stalled?)"
     );
 
