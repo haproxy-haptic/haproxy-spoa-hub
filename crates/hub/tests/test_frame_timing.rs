@@ -21,8 +21,9 @@ use spop::types::TypedData;
 
 const MESSAGE: &str = "check-timing";
 
-/// The values recorded in histogram `name` for [`MESSAGE`] since the last
-/// snapshot.
+/// The values recorded in histogram `name` for [`MESSAGE`] across the
+/// snapshots in `snapshot`. Each snapshot drains the histogram and lists it even
+/// when empty, so every matching entry counts.
 fn histogram(snapshot: &[(CompositeKey, DebugValue)], name: &str) -> Vec<f64> {
     let want = CompositeKey::new(
         MetricKind::Histogram,
@@ -30,13 +31,13 @@ fn histogram(snapshot: &[(CompositeKey, DebugValue)], name: &str) -> Vec<f64> {
     );
     snapshot
         .iter()
-        .find_map(|(key, value)| match value {
-            DebugValue::Histogram(values) if *key == want => {
-                Some(values.iter().map(|v| v.into_inner()).collect())
-            }
+        .filter_map(|(key, value)| match value {
+            DebugValue::Histogram(values) if *key == want => Some(values),
             _ => None,
         })
-        .unwrap_or_default()
+        .flatten()
+        .map(|v| v.into_inner())
+        .collect()
 }
 
 fn snapshot(snapshotter: &Snapshotter) -> Vec<(CompositeKey, DebugValue)> {
