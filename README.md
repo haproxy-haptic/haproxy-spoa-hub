@@ -174,9 +174,10 @@ they take delays the frames HAProxy is still waiting for, so those miss the
 timeout too. Set it to the same value as `timeout processing`, or set each
 message's entry in `frame_deadline_ms_by_message` to the `timeout processing`
 of the agent that sends it. The age counts
-from when the hub read the frame off the socket, so time the frame spent in the
-socket buffers before that is not included, and the hub may still evaluate a
-few frames HAProxy has given up on. A plugin call that would end after the
+from when the hub read the frame off the socket. The hub keeps reading while
+frames wait for a plugin, so that is close to when HAProxy sent it, but time in
+the socket buffers is not included and the hub may still evaluate a few frames
+HAProxy has given up on. A plugin call that would end after the
 frame's deadline is cut off there; like a plugin timeout, the call itself keeps
 its concurrency slot until it returns.
 
@@ -189,9 +190,9 @@ its concurrency slot until it returns.
 | `messages` | array | yes | — | SPOE message names this plugin handles |
 | `depends_on` | array | no | `[]` | Plugin names that must complete before this one |
 | `timeout_ms` | integer | no | `default_timeout_ms` | Per-plugin timeout override |
-| `max_concurrency` | integer | no | available CPUs | Maximum simultaneously executing calls for this plugin. Timed-out calls keep occupying a slot until they actually return. While a frame's first plugin is at this limit, its connection stops reading, so further frames wait in HAProxy, for at most `queue_timeout_ms` or `timeout_ms`; then the call is admitted as below. |
+| `max_concurrency` | integer | no | available CPUs | Maximum simultaneously executing calls for this plugin. Timed-out calls keep occupying a slot until they actually return. While a frame's first plugin is at this limit, the frame waits in the hub for a slot, in arrival order, for at most `queue_timeout_ms` or `timeout_ms`; then the call is admitted as below. The connection keeps reading the frames behind it. Up to 256 frames per connection wait, each holding at most the negotiated `max-frame-size` of memory; further frames are admitted as below at once. |
 | `max_queue` | integer | no | `0` | Maximum calls of a dependent plugin (`depends_on`) waiting for a concurrency slot. Zero rejects excess work immediately. |
-| `queue_timeout_ms` | integer | no | remaining `timeout_ms` | Maximum queue wait when `max_queue > 0`; the total call still cannot exceed `timeout_ms`. Also bounds a connection's wait for a slot of a frame's first plugin. |
+| `queue_timeout_ms` | integer | no | remaining `timeout_ms` | Maximum queue wait when `max_queue > 0`; the total call still cannot exceed `timeout_ms`. Also bounds a frame's wait for a slot of its first plugin. |
 | `params` | table | no | `{}` | Typed parameters passed to `init()` (supports nested tables, arrays, and all TOML types) |
 
 On reload, a plugin whose `library` and `params` are unchanged keeps its

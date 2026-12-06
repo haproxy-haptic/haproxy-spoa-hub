@@ -1,24 +1,24 @@
-//! Plugin slots a NOTIFY frame reserves before its connection reads on.
+//! Plugin slots a NOTIFY frame reserves before it runs.
 //!
-//! A connection's read loop takes one slot of each plugin the frame starts with
-//! (the first execution group of its first handled message) from that plugin's
-//! own admission semaphore — the same fixed or adaptive limit (ADR-0002) dispatch
-//! would otherwise admit against. While it waits for a slot the loop stops
-//! reading, so a burst waits in `HAProxy`'s buffers (backpressure) rather than in
-//! the hub, and the hub reads as many frames as its plugins can run. A frame no
-//! longer reaches its first plugin only to find it full and be answered
-//! `overloaded`.
+//! Each frame takes one slot of each plugin it starts with (the first execution
+//! group of its first handled message) from that plugin's own admission
+//! semaphore — the same fixed or adaptive limit (ADR-0002) dispatch would
+//! otherwise admit against. A frame that finds a plugin full waits for a slot in
+//! the hub, in arrival order, while its connection goes on reading the frames
+//! behind it, so their age counts from when the peer sent them. A burst runs as
+//! fast as the plugins' slots free up, and a frame no longer reaches its first
+//! plugin only to find it full and be answered `overloaded`.
 //!
 //! The wait for a slot is bounded like a queued call: by the plugin's
-//! `queue_timeout_ms` when set, otherwise by its `timeout_ms`. A plugin whose
-//! calls hang keeps its slots, and without the bound one connection would stop
-//! reading for good. When the bound passes the frame goes ahead without that
-//! slot and dispatch admits the call as usual, so the request gets a verdict
-//! (`overloaded`) instead of waiting out `HAProxy`'s processing timeout.
+//! `queue_timeout_ms` when set, otherwise by its `timeout_ms`, so a plugin whose
+//! calls hang can't hold frames for good. When the bound passes the frame goes
+//! ahead without that slot and dispatch admits the call as usual, so the request
+//! gets a verdict (`overloaded`) instead of waiting out `HAProxy`'s processing
+//! timeout.
 //!
 //! Slots are taken one plugin at a time in name order and never more than one
-//! per plugin per frame, so two read loops cannot each hold a slot the other is
-//! waiting for, and a frame never waits for more slots than an adaptive limit
+//! per plugin per frame, so two waiting frames cannot each hold a slot the other
+//! is waiting for, and a frame never waits for more slots than an adaptive limit
 //! that shrank to one can grant. Only the first message's plugins are reserved,
 //! and dispatch takes their slots as soon as the frame starts, so no slot sits
 //! idle behind other work of the frame.

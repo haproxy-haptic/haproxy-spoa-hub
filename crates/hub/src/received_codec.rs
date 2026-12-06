@@ -3,8 +3,7 @@
 //! One socket read can bring in several pipelined frames, and the read loop
 //! decodes them one by one as it gets to them. A frame's age has to count from
 //! the read that brought in its last byte, not from when the loop decoded it,
-//! or a frame that sat in the read buffer behind a backpressured loop would look
-//! fresh.
+//! or a frame that sat in the read buffer would look younger than it is.
 //!
 //! `Framed` calls the decoder right after every read that returned data, so the
 //! decoder sees each read as new bytes at the end of its buffer and timestamps

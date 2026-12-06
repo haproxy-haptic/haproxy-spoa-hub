@@ -102,10 +102,10 @@ async fn burst_within_plugin_limit_runs_in_one_wave_at_idle_cpu() {
 }
 
 /// A burst larger than the plugin's concurrency limit waits for the plugin's
-/// slots: backpressure, not an `overloaded` verdict for frames that would have
-/// been served a moment later.
+/// slots, not an `overloaded` verdict for frames that would have been served a
+/// moment later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn burst_beyond_plugin_limit_is_backpressured_not_shed() {
+async fn burst_beyond_plugin_limit_waits_for_slots_not_shed() {
     let mut cfg = common::delay_config("delay", "check-shed", 2000);
     cfg.max_concurrency = Some(2);
     cfg.max_queue = 0;
