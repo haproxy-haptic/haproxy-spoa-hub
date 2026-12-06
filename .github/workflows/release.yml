@@ -24,7 +24,7 @@ env:
   # renovate: datasource=crate depName=cargo-auditable
   CARGO_AUDITABLE_VERSION: "0.7.4"
   # renovate: datasource=docker depName=anchore/syft
-  SYFT_VERSION: "v1.52.0"
+  SYFT_VERSION: "v1.57.2"
   PRERELEASE: ${{ contains(github.ref_name, '-') }}
   IMAGE: ghcr.io/haproxy-haptic/haproxy-spoa-hub
   CERT_IDENTITY: https://github.com/haproxy-haptic/haproxy-spoa-hub/.github/workflows/release.yml@${{ github.ref }}
