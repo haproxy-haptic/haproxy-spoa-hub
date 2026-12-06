@@ -6,6 +6,7 @@ pub mod crash_handler;
 pub mod dispatch;
 pub mod frame_admission;
 mod frame_execution;
+pub mod frame_timing;
 pub mod listener;
 pub mod metrics;
 pub mod plugin;

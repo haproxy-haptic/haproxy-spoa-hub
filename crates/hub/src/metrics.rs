@@ -14,6 +14,11 @@ pub fn init_metrics(addr: Option<SocketAddr>) -> anyhow::Result<()> {
     const LATENCY_BUCKETS: &[f64] = &[
         0.0001, 0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0,
     ];
+    // Frame delays are measured against HAProxy's `timeout processing`, so they
+    // need resolution around typical values (100-500 ms) and room above them.
+    const FRAME_DELAY_BUCKETS: &[f64] = &[
+        0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0, 2.5, 5.0,
+    ];
     if let Some(addr) = addr {
         let builder = metrics_exporter_prometheus::PrometheusBuilder::new()
             .with_http_listener(addr)
@@ -32,6 +37,10 @@ pub fn init_metrics(addr: Option<SocketAddr>) -> anyhow::Result<()> {
             .set_buckets_for_metric(
                 metrics_exporter_prometheus::Matcher::Prefix("spoa_ack_flush_duration".into()),
                 LATENCY_BUCKETS,
+            )?
+            .set_buckets_for_metric(
+                metrics_exporter_prometheus::Matcher::Prefix("spoa_frame_".into()),
+                FRAME_DELAY_BUCKETS,
             )?
             .set_buckets_for_metric(
                 metrics_exporter_prometheus::Matcher::Full("spoa_ack_batch_size".into()),
@@ -91,6 +100,23 @@ fn describe_metrics() {
     describe_histogram!(
         "spoa_message_duration_seconds",
         "Per-message processing latency in seconds"
+    );
+    describe_histogram!(
+        "spoa_frame_receive_delay_seconds",
+        "Time from when HAProxy started processing a NOTIFY frame's message until \
+         the hub read the frame: connection setup, HAProxy's queueing and the \
+         socket. Counts against HAProxy's `timeout processing` but not against \
+         spoa_message_duration_seconds or frame deadlines. Recorded only for \
+         frames whose message carries `hub.started_us=date(0,us)`, labelled by the \
+         frame's first handled message. Needs HAProxy and the hub on one clock."
+    );
+    describe_histogram!(
+        "spoa_frame_reply_delay_seconds",
+        "Time from when HAProxy started processing a NOTIFY frame's message until \
+         the hub flushed its ACK: what HAProxy's `timeout processing` is measured \
+         against, except for HAProxy's own handling of the ACK. Frames above that \
+         timeout were answered after HAProxy gave up on them. Same conditions and \
+         labels as spoa_frame_receive_delay_seconds."
     );
     describe_gauge!(
         "spoa_active_connections",
@@ -288,6 +314,8 @@ pub struct MessageMetrics {
     pub duration: Histogram,
     pub total: Counter,
     pub expired: Counter,
+    pub receive_delay: Histogram,
+    pub reply_delay: Histogram,
 }
 
 impl MessageMetrics {
@@ -298,6 +326,12 @@ impl MessageMetrics {
             duration: histogram!("spoa_message_duration_seconds", "message" => message.to_owned()),
             total: counter!("spoa_messages_total", "message" => message.to_owned()),
             expired: counter!("spoa_messages_expired_total", "message" => message.to_owned()),
+            receive_delay: histogram!(
+                "spoa_frame_receive_delay_seconds", "message" => message.to_owned()
+            ),
+            reply_delay: histogram!(
+                "spoa_frame_reply_delay_seconds", "message" => message.to_owned()
+            ),
         }
     }
 }

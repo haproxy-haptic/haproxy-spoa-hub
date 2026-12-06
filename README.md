@@ -438,6 +438,15 @@ Skipped plugins incur zero processing overhead (no thread pool scheduling, no FF
 
 The hub logs skipped plugins at debug level and records a `spoa_plugin_skips_total` Prometheus counter with a `plugin` label.
 
+`hub.started_us` tells the hub when HAProxy started processing the message, in microseconds since the Unix epoch:
+
+```
+spoe-message check-request
+    args src=src method=method path=path hub.started_us=date(0,us)
+```
+
+HAProxy's `timeout processing` runs from that moment, which comes before HAProxy has a connection to the hub. With the argument, the hub records how long frames took to reach it (`spoa_frame_receive_delay_seconds`) and to be answered (`spoa_frame_reply_delay_seconds`) on HAProxy's clock, so a frame answered after HAProxy gave up shows up even when the hub itself was fast. It only measures: frame deadlines still count from when the hub read the frame. Send it only when HAProxy and the hub run on the same host, because it compares their wall clocks.
+
 ### 9. Build and deploy
 
 ```bash
@@ -521,6 +530,8 @@ metrics_addr = "0.0.0.0:9090"
 | `spoa_messages_expired_total` | counter | `message` | Messages not evaluated because their frame was older than the listener's `frame_deadline_ms`; not counted in `spoa_messages_total` |
 | `spoa_request_id_source_total` | counter | `source` | Where each message's correlation id came from: `adopted` (HAProxy sent a usable `req_id`), `generated` (none arrived), `rejected` (one arrived and failed validation — alert on this: the hub and the access log then name every request differently) |
 | `spoa_message_duration_seconds` | histogram | `message` | Per-message processing latency |
+| `spoa_frame_receive_delay_seconds` | histogram | `message` | From HAProxy starting to process a frame's message to the hub reading the frame; only for messages carrying `hub.started_us` |
+| `spoa_frame_reply_delay_seconds` | histogram | `message` | From HAProxy starting to process a frame's message to the hub flushing its ACK; compare with HAProxy's `timeout processing` |
 | `spoa_active_connections` | gauge | — | Current active SPOP connections |
 | `spoa_plugin_errors_total` | counter | `plugin`, `kind` | Plugin processing errors (`kind`: `transient` or `permanent`) |
 | `spoa_plugin_timeouts_total` | counter | `plugin` | Plugin timeout events |
