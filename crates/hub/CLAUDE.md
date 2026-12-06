@@ -58,7 +58,8 @@ the v1 baseline is read.
 |--------|---------------|
 | `config.rs` | TOML config parsing, deserialization, validation (9 rules) |
 | `listener.rs` | Unix socket + TCP listeners with `CancellationToken` shutdown |
-| `connection.rs` | Per-connection SPOP lifecycle (handshake, NOTIFY/ACK, disconnect) |
+| `connection.rs` | Per-connection SPOP lifecycle (handshake, NOTIFY/ACK, disconnect); answers frames past the listener's `frame_deadline_ms` without actions |
+| `received_codec.rs` | `SpopCodec` wrapper that stamps each frame with the time of the socket read that completed it |
 | `dispatch.rs` | Message → plugin routing, parallel execution, variable prefixing |
 | `registry.rs` | Plugin registry, `ExecutionPlan` builder (topological sort), `SharedRegistry` type |
 | `plugin.rs` | `Plugin` handle: owns the dlopened `Library`, vtable pointer, state pointer; method accessors do the version-gating |

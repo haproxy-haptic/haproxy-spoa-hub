@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::{ListenerConfig, ListenerType},
     connection::handle_connection,
+    frame_admission::FrameDeadlines,
     metrics,
     registry::SharedRegistry,
 };
@@ -48,14 +49,15 @@ pub async fn start_listeners(
         let semaphore = conn_semaphore.clone();
         let address = config.address.clone();
         let listener_type = config.listener_type;
+        let connections = Connections {
+            registry,
+            semaphore,
+            frame_deadlines: Arc::new(config.frame_deadlines()),
+        };
         handles.push(tokio::spawn(async move {
             let result = match listener_type {
-                ListenerType::Unix => {
-                    run_unix_listener(&address, registry, shutdown, semaphore).await
-                }
-                ListenerType::Tcp => {
-                    run_tcp_listener(&address, registry, shutdown, semaphore).await
-                }
+                ListenerType::Unix => run_unix_listener(&address, &connections, shutdown).await,
+                ListenerType::Tcp => run_tcp_listener(&address, &connections, shutdown).await,
             };
             if let Err(e) = result {
                 tracing::error!(error = %e, address = %address, "listener failed");
@@ -100,16 +102,26 @@ pub async fn start_listeners(
     Ok(())
 }
 
+/// What a listener hands each connection it accepts.
+struct Connections {
+    registry: SharedRegistry,
+    /// The global connection limit, shared by all listeners.
+    semaphore: Option<Arc<Semaphore>>,
+    /// The listener's `frame_deadline_ms` settings.
+    frame_deadlines: Arc<FrameDeadlines>,
+}
+
 /// Spawn a connection handler with semaphore-gated concurrency and metrics tracking.
-fn spawn_connection<S>(stream: S, registry: &SharedRegistry, semaphore: Option<&Arc<Semaphore>>)
+fn spawn_connection<S>(stream: S, connections: &Connections)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let count = ACTIVE_CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
     metrics::update_active_connections(count);
 
-    let registry = Arc::clone(registry);
-    let permit = semaphore.map(Arc::clone);
+    let registry = Arc::clone(&connections.registry);
+    let permit = connections.semaphore.clone();
+    let frame_deadlines = Arc::clone(&connections.frame_deadlines);
     tokio::spawn(async move {
         let _permit = match permit {
             // A closed semaphore means the hub is shutting down: abandon this
@@ -125,7 +137,7 @@ where
             }
             None => None,
         };
-        handle_connection(stream, registry).await;
+        handle_connection(stream, registry, frame_deadlines).await;
         let count = ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed) - 1;
         metrics::update_active_connections(count);
     });
@@ -138,8 +150,7 @@ where
 async fn accept_loop<L, S>(
     listener: &L,
     transport: &str,
-    registry: &SharedRegistry,
-    semaphore: Option<&Arc<Semaphore>>,
+    connections: &Connections,
     shutdown: &CancellationToken,
 ) where
     L: Accept<Stream = S>,
@@ -149,7 +160,7 @@ async fn accept_loop<L, S>(
         tokio::select! {
             result = listener.accept_stream() => {
                 match result {
-                    Ok(stream) => spawn_connection(stream, registry, semaphore),
+                    Ok(stream) => spawn_connection(stream, connections),
                     Err(e) => tracing::error!(
                         error = %e, %transport, "failed to accept connection"
                     ),
@@ -188,9 +199,8 @@ impl Accept for UnixListener {
 
 async fn run_unix_listener(
     path: &str,
-    registry: SharedRegistry,
+    connections: &Connections,
     shutdown: CancellationToken,
-    semaphore: Option<Arc<Semaphore>>,
 ) -> anyhow::Result<()> {
     // Clean up stale socket file
     if Path::new(path).exists() {
@@ -203,19 +213,18 @@ async fn run_unix_listener(
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
 
     tracing::info!(transport = "unix", address = %path, "listening");
-    accept_loop(&listener, "unix", &registry, semaphore.as_ref(), &shutdown).await;
+    accept_loop(&listener, "unix", connections, &shutdown).await;
     Ok(())
 }
 
 async fn run_tcp_listener(
     addr: &str,
-    registry: SharedRegistry,
+    connections: &Connections,
     shutdown: CancellationToken,
-    semaphore: Option<Arc<Semaphore>>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(transport = "tcp", address = %addr, "listening");
-    accept_loop(&listener, "tcp", &registry, semaphore.as_ref(), &shutdown).await;
+    accept_loop(&listener, "tcp", connections, &shutdown).await;
     Ok(())
 }
 

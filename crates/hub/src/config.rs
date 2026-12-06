@@ -50,6 +50,29 @@ pub struct ListenerConfig {
     #[serde(rename = "type")]
     pub listener_type: ListenerType,
     pub address: String,
+    /// How long `HAProxy` waits for a NOTIFY frame's ACK on this listener: its
+    /// `timeout processing`. A frame older than this when it is due to run a
+    /// plugin is not evaluated; it gets an ACK without actions, which `HAProxy`
+    /// discards anyway. Counts from when the hub reads the frame. Unset or 0
+    /// evaluates every frame.
+    #[serde(default)]
+    pub frame_deadline_ms: Option<u64>,
+    /// `frame_deadline_ms` per SPOE message, for SPOE agents with different
+    /// `timeout processing` that share this listener. A frame's deadline is the
+    /// longest of its messages' deadlines; 0 disables it for that message.
+    #[serde(default)]
+    pub frame_deadline_ms_by_message: HashMap<String, u64>,
+}
+
+impl ListenerConfig {
+    /// The listener's frame deadlines.
+    #[must_use]
+    pub fn frame_deadlines(&self) -> crate::frame_admission::FrameDeadlines {
+        crate::frame_admission::FrameDeadlines::new(
+            self.frame_deadline_ms,
+            &self.frame_deadline_ms_by_message,
+        )
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -446,6 +469,33 @@ mod tests {
         );
         let result = HubConfig::load_from_str(&cfg);
         assert!(result.is_ok(), "expected Ok, got: {result:?}");
+    }
+
+    #[test]
+    fn listener_frame_deadlines_parse() {
+        let cfg = r#"
+            plugin_dir = "/x"
+            [[listeners]]
+            type = "unix"
+            address = "/tmp/s"
+            frame_deadline_ms = 500
+            frame_deadline_ms_by_message = { "check-request" = 115, "check-auth" = 0 }
+            [[listeners]]
+            type = "tcp"
+            address = "127.0.0.1:1"
+            [[plugins]]
+            name = "noop"
+            library = "lib.so"
+            messages = ["check-request"]
+        "#;
+        let parsed: HubConfig = toml::from_str(cfg).unwrap();
+        let first = &parsed.listeners[0];
+        assert_eq!(first.frame_deadline_ms, Some(500));
+        assert_eq!(first.frame_deadline_ms_by_message["check-request"], 115);
+        assert_eq!(first.frame_deadline_ms_by_message["check-auth"], 0);
+        let second = &parsed.listeners[1];
+        assert_eq!(second.frame_deadline_ms, None, "disabled by default");
+        assert!(second.frame_deadline_ms_by_message.is_empty());
     }
 
     #[test]

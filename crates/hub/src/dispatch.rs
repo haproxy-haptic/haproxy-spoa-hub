@@ -25,6 +25,8 @@ enum PluginCallResult {
     Completed(PluginResult),
     TaskError(String),
     Timeout,
+    /// The frame passed its deadline before or during the call.
+    Expired,
 }
 
 /// Alias for the extra-args map threaded through the dispatch pipeline.
@@ -39,6 +41,9 @@ enum PluginStatus {
     Timeout,
     Overloaded,
     Skipped,
+    /// `HAProxy` stopped waiting for the frame. Never reaches an ACK: the frame
+    /// is answered without actions.
+    Expired,
 }
 
 impl PluginStatus {
@@ -49,6 +54,7 @@ impl PluginStatus {
             Self::Timeout => "timeout",
             Self::Overloaded => "overloaded",
             Self::Skipped => "skipped",
+            Self::Expired => "expired",
         }
     }
 }
@@ -197,6 +203,9 @@ fn expand_skip_cascade(
 pub struct DispatchResult {
     /// All collected transaction variables with namespace prefixes applied.
     pub variables: Vec<(VarScope, String, SpoeValue)>,
+    /// The frame passed its deadline, so dispatch stopped evaluating it and
+    /// `variables` is incomplete. The frame is answered without actions.
+    pub expired: bool,
 }
 
 fn append_plugin_variables(
@@ -304,6 +313,16 @@ pub async fn dispatch_admitted_message(
         )
         .await;
 
+        if group_results
+            .iter()
+            .any(|outcome| outcome.status == PluginStatus::Expired)
+        {
+            return DispatchResult {
+                variables,
+                expired: true,
+            };
+        }
+
         for outcome in group_results {
             let plugin_name = outcome.name;
             if outcome.status != PluginStatus::Ok {
@@ -334,7 +353,10 @@ pub async fn dispatch_admitted_message(
         }
     }
 
-    DispatchResult { variables }
+    DispatchResult {
+        variables,
+        expired: false,
+    }
 }
 
 /// Execute a group of plugins in parallel via `spawn_blocking` + `join_all`.
@@ -362,6 +384,7 @@ async fn execute_group(
         None => Arc::clone(message),
     };
 
+    let frame_deadline = admission.deadline().map(tokio::time::Instant::into_std);
     let mut call = |plugin_name: &str| {
         let reserved = admission.take(plugin_name);
         let Some(entry) = registry.get_plugin(plugin_name) else {
@@ -376,7 +399,10 @@ async fn execute_group(
         };
         let plugin_metrics = Arc::clone(&entry.metrics);
         let msg = Arc::clone(&base_msg);
-        let timeout = entry.timeout;
+        let budget = CallBudget {
+            timeout: entry.timeout,
+            frame_deadline,
+        };
 
         let name = plugin_name.to_owned();
         Some(execute_plugin(
@@ -385,7 +411,7 @@ async fn execute_group(
             msg,
             slot,
             plugin_metrics,
-            timeout,
+            budget,
             group.len() == 1,
         ))
     };
@@ -481,21 +507,47 @@ struct PluginSlot {
     reserved: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
+/// How long a call may take: the plugin's own timeout, and the deadline of the
+/// frame it serves, after which `HAProxy` no longer waits for the ACK.
+struct CallBudget {
+    timeout: Duration,
+    frame_deadline: Option<Instant>,
+}
+
+impl CallBudget {
+    fn frame_expired(&self, now: Instant) -> bool {
+        self.frame_deadline.is_some_and(|deadline| now >= deadline)
+    }
+}
+
 async fn execute_plugin(
     name: String,
     instance: Arc<crate::plugin::Plugin>,
     message: Arc<SpoeMessage>,
     slot: PluginSlot,
     plugin_metrics: Arc<PluginMetrics>,
-    timeout: Duration,
+    budget: CallBudget,
     standalone: bool,
 ) -> PluginOutcome {
     let start = Instant::now();
+    let timeout = budget.timeout;
     let deadline = start + timeout;
     let PluginSlot {
         admission,
         reserved,
     } = slot;
+    let expired = |name| PluginOutcome {
+        name,
+        status: PluginStatus::Expired,
+        result: None,
+    };
+
+    if budget.frame_expired(start) {
+        if let Some(permit) = reserved {
+            admission.release(permit);
+        }
+        return expired(name);
+    }
 
     let permit = match reserved {
         Some(permit) => permit,
@@ -511,7 +563,12 @@ async fn execute_plugin(
         },
     };
 
-    if Instant::now() >= deadline {
+    let admitted = Instant::now();
+    if budget.frame_expired(admitted) {
+        admission.release(permit);
+        return expired(name);
+    }
+    if admitted >= deadline {
         plugin_metrics.timeouts.increment(1);
         return PluginOutcome {
             name,
@@ -519,6 +576,11 @@ async fn execute_plugin(
             result: None,
         };
     }
+
+    // A call that would end after the frame's deadline is cut off there: its
+    // result could only go into an ACK `HAProxy` discards.
+    let frame_bounded = budget.frame_deadline.filter(|&frame| frame < deadline);
+    let call_deadline = frame_bounded.unwrap_or(deadline);
 
     plugin_metrics.in_flight.increment(1.0);
     let in_flight = InFlightGuard {
@@ -535,7 +597,7 @@ async fn execute_plugin(
         // The blocking pool can be occupied when admission succeeded. An
         // expired job must release both fixed and adaptive capacity without
         // starting FFI or adding a fictitious service-time sample.
-        let result = if call_start >= deadline {
+        let result = if call_start >= call_deadline {
             PluginCallResult::Timeout
         } else {
             let out = span.in_scope(|| instance.process(&message));
@@ -545,7 +607,7 @@ async fn execute_plugin(
             if let Some(limiter) = &adaptive {
                 limiter.on_complete(service, limiter.in_flight());
             }
-            if completed > deadline {
+            if completed > call_deadline {
                 PluginCallResult::Timeout
             } else {
                 PluginCallResult::Completed(out)
@@ -557,7 +619,10 @@ async fn execute_plugin(
         result
     };
 
-    let result = run_admitted(call, deadline.into(), standalone).await;
+    let result = match run_admitted(call, call_deadline.into(), standalone).await {
+        PluginCallResult::Timeout if frame_bounded.is_some() => PluginCallResult::Expired,
+        result => result,
+    };
     handle_plugin_result(name, result, start, timeout, &plugin_metrics)
 }
 
@@ -635,6 +700,18 @@ fn handle_plugin_result(
             PluginOutcome {
                 name,
                 status: PluginStatus::Error,
+                result: None,
+            }
+        }
+        PluginCallResult::Expired => {
+            tracing::debug!(
+                plugin = %name,
+                latency_us = elapsed_us,
+                "frame deadline passed during plugin call"
+            );
+            PluginOutcome {
+                name,
+                status: PluginStatus::Expired,
                 result: None,
             }
         }
@@ -1083,7 +1160,10 @@ mod tests {
                             reserved: None,
                         },
                         Arc::clone(&plugin_metrics),
-                        timeout,
+                        CallBudget {
+                            timeout,
+                            frame_deadline: None,
+                        },
                         false,
                     )
                     .await;

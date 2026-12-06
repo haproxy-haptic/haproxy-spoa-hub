@@ -5,7 +5,6 @@ use futures::{SinkExt, StreamExt, stream::SplitStream};
 use spop::{
     MAX_FRAME_SIZE_LIMIT, SpopFrame,
     actions::Action,
-    codec::SpopCodec,
     frame::{FramePayload, FrameType},
     frames::{Ack, AgentDisconnect, AgentHello, FrameCapabilities},
 };
@@ -26,8 +25,9 @@ use crate::{
         dispatch_admitted_message, spoe_value_into_typed_data, typed_data_to_spoe_value,
         var_scope_to_spop,
     },
-    frame_admission::FrameAdmission,
+    frame_admission::{FrameAdmission, FrameDeadlines},
     metrics,
+    received_codec::{Received, ReceivedCodec},
     registry::{PluginRegistry, SharedRegistry},
     request_id,
 };
@@ -63,11 +63,19 @@ impl Drop for InflightGuard {
 /// When a plugin is at its admission limit the loop stops reading, the socket
 /// buffer fills, and the peer is backpressured — the excess queues in the peer's
 /// buffers (graceful) rather than being answered `overloaded`.
-pub async fn handle_connection<S>(stream: S, registry: SharedRegistry)
-where
+///
+/// `deadlines` say how long the peer waits for a NOTIFY frame's ACK
+/// (`HAProxy`'s `timeout processing`), counted from when the frame was read off
+/// the socket. A frame past its deadline is answered without actions instead of
+/// being evaluated.
+pub async fn handle_connection<S>(
+    stream: S,
+    registry: SharedRegistry,
+    deadlines: Arc<FrameDeadlines>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut framed = Framed::new(stream, SpopCodec::default());
+    let mut framed = Framed::new(stream, ReceivedCodec::default());
 
     // Steps 1-2: SPOP handshake (HAPROXY-HELLO -> AGENT-HELLO).
     let Some(is_healthcheck) = perform_handshake(&mut framed).await else {
@@ -102,11 +110,11 @@ where
     // immediately instead of stalling behind the permit wait. Holding at most
     // one frame keeps this from reading far ahead, which would defeat the
     // socket-level backpressure.
-    let mut pending: Option<Box<dyn SpopFrame>> = None;
+    let mut pending: Option<Received> = None;
 
     loop {
-        let frame = match pending.take() {
-            Some(frame) => frame,
+        let Received { frame, at } = match pending.take() {
+            Some(received) => received,
             None => match reader.next().await {
                 Some(Ok(frame)) => frame,
                 Some(Err(e)) => {
@@ -129,7 +137,10 @@ where
                 // frame is dispatched against the registry snapshot its slots
                 // were taken from.
                 let snapshot = registry.load_full();
-                let mut admission = FrameAdmission::for_frame(frame.as_ref(), &snapshot);
+                let deadline = deadlines
+                    .for_frame(frame.as_ref())
+                    .map(|d| tokio::time::Instant::from_std(at + d));
+                let mut admission = FrameAdmission::for_frame(frame.as_ref(), &snapshot, deadline);
                 match reserve_plugin_slots(&mut admission, &mut reader).await {
                     Reservation::Ready => {}
                     Reservation::ReadyWithPending(held) => {
@@ -181,7 +192,7 @@ enum Reservation {
     Ready,
     /// Every slot is held and a NOTIFY frame arrived while waiting — the caller
     /// holds it for the next iteration (one-frame look-ahead).
-    ReadyWithPending(Box<dyn SpopFrame>),
+    ReadyWithPending(Received),
     /// `HAProxy` sent a clean disconnect while we were backpressured.
     Disconnect,
     /// The connection closed; stop the read loop.
@@ -199,7 +210,7 @@ enum Reservation {
 /// the slow path.
 async fn reserve_plugin_slots<S>(
     admission: &mut FrameAdmission,
-    reader: &mut SplitStream<Framed<S, SpopCodec>>,
+    reader: &mut SplitStream<Framed<S, ReceivedCodec>>,
 ) -> Reservation
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -224,7 +235,7 @@ where
             tracing::error!(error = %e, "error reading frame while backpressured");
             Reservation::Stop
         }
-        Some(Ok(f)) if f.frame_type() == &FrameType::HaproxyDisconnect => {
+        Some(Ok(f)) if f.frame.frame_type() == &FrameType::HaproxyDisconnect => {
             tracing::debug!("HAProxy disconnected (while backpressured)");
             Reservation::Disconnect
         }
@@ -242,13 +253,13 @@ where
 /// (advertising the `pipelining` capability). Returns `Some(is_healthcheck)` on
 /// success — the caller returns early for a health-check connection — or `None`
 /// if the handshake failed, in which case the caller drops the connection.
-async fn perform_handshake<S>(framed: &mut Framed<S, SpopCodec>) -> Option<bool>
+async fn perform_handshake<S>(framed: &mut Framed<S, ReceivedCodec>) -> Option<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let hello_frame = match framed.next().await {
-        Some(Ok(frame)) if frame.frame_type() == &FrameType::HaproxyHello => frame,
-        Some(Ok(frame)) => {
+        Some(Ok(Received { frame, .. })) if frame.frame_type() == &FrameType::HaproxyHello => frame,
+        Some(Ok(Received { frame, .. })) => {
             tracing::error!(
                 frame_type = ?frame.frame_type(),
                 "expected HAPROXY-HELLO, got different frame"
@@ -301,7 +312,7 @@ where
 
 type AckFrame = Box<dyn SpopFrame>;
 
-type WriteHalf<S> = futures::stream::SplitSink<Framed<S, SpopCodec>, AckFrame>;
+type WriteHalf<S> = futures::stream::SplitSink<Framed<S, ReceivedCodec>, AckFrame>;
 
 struct AckWriter<S> {
     sink: Arc<Mutex<Option<WriteHalf<S>>>>,
@@ -400,9 +411,19 @@ async fn handle_notify_frame(
     // plugin slots from; holding it keeps that registry alive (and visible to a
     // reload's quiesce phase) for the duration of this frame's processing.
 
+    // Once the frame passes its deadline HAProxy discards its ACK, so the rest
+    // of its handled messages are not evaluated and the ACK carries no actions.
+    // A message no plugin handles is still reported as unhandled.
+    let mut expired = false;
     for msg in messages {
         let start = Instant::now();
         let msg_name = msg.name();
+        let plan = current_registry.plan_for_message(msg_name);
+        if plan.is_some() && (expired || admission.expired()) {
+            expired = true;
+            record_message_expired(current_registry, msg_name);
+            continue;
+        }
 
         // Convert spop message args to our SpoeMessage type
         let mut args = msg
@@ -444,8 +465,7 @@ async fn handle_notify_frame(
             req_id = %request_id,
         );
 
-        // Look up execution plan for this message
-        if let Some(plan) = current_registry.plan_for_message(msg_name) {
+        if let Some(plan) = plan {
             // .instrument() rather than span.enter(): this future is awaited, and a
             // synchronous span guard held across an await stays entered while the
             // task is suspended, attributing other tasks' events to this request.
@@ -453,6 +473,11 @@ async fn handle_notify_frame(
                 dispatch_admitted_message(&spoe_msg, plan, current_registry, &mut admission)
                     .instrument(span)
                     .await;
+            if result.expired {
+                expired = true;
+                record_message_expired(current_registry, msg_name);
+                continue;
+            }
 
             // Add all variables to the ACK response
             ack.actions
@@ -509,5 +534,91 @@ async fn handle_notify_frame(
         );
     }
 
+    if expired {
+        tracing::debug!(
+            stream_id = metadata.stream_id,
+            frame_id = metadata.frame_id,
+            "frame deadline passed; ACK carries no actions"
+        );
+        ack.actions.clear();
+    }
     ack
+}
+
+fn record_message_expired(registry: &PluginRegistry, message: &str) {
+    match registry.message_metrics(message) {
+        Some(m) => m.expired.increment(1),
+        None => metrics::record_message_expired(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{load_test_plugins, plugin_config};
+    use ::metrics::{Key, Label};
+    use metrics_util::{
+        CompositeKey, MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
+    use spop::{
+        frame::{FrameFlags, Message, Metadata},
+        frames::notify::NotifyFrame,
+        types::TypedData,
+    };
+
+    /// A frame past its deadline counts its handled messages as expired and
+    /// still reports a message no plugin handles as unhandled.
+    #[test]
+    fn past_the_deadline_unhandled_messages_stay_unhandled() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        ::metrics::with_local_recorder(&recorder, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let noop = plugin_config("noop", "libnoop_plugin.so", &["handled"], 100);
+                let registry =
+                    Arc::new(PluginRegistry::build(load_test_plugins(&[noop], 100)).unwrap());
+                let frame: Box<dyn SpopFrame> = Box::new(NotifyFrame {
+                    metadata: Metadata {
+                        flags: FrameFlags::new(true, false),
+                        stream_id: 1,
+                        frame_id: 1,
+                    },
+                    messages: ["handled", "ghost"]
+                        .iter()
+                        .map(|name| Message::new(name, std::iter::empty::<(&str, TypedData)>()))
+                        .collect(),
+                });
+                let passed = Some(tokio::time::Instant::now());
+                let admission = FrameAdmission::for_frame(frame.as_ref(), &registry, passed);
+                let ack = handle_notify_frame(frame, &registry, admission).await;
+                assert!(ack.actions.is_empty(), "the ACK carries no actions");
+            });
+        });
+
+        let counts: Vec<_> = snapshotter.snapshot().into_vec();
+        let counter = |name: &str, message: &str| {
+            let want = CompositeKey::new(
+                MetricKind::Counter,
+                Key::from_parts(
+                    name.to_owned(),
+                    vec![Label::new("message", message.to_owned())],
+                ),
+            );
+            counts
+                .iter()
+                .find_map(|(key, _, _, value)| match value {
+                    DebugValue::Counter(n) if *key == want => Some(*n),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(counter("spoa_messages_expired_total", "handled"), 1);
+        assert_eq!(counter("spoa_messages_unhandled_total", "ghost"), 1);
+        assert_eq!(counter("spoa_messages_expired_total", "ghost"), 0);
+    }
 }
