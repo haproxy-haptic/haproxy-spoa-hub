@@ -195,14 +195,12 @@ pub async fn handle_connection<S>(
 
     // On a clean HAPROXY-DISCONNECT, reply with AGENT-DISCONNECT only after the
     // in-flight ACKs have drained (nothing may follow it on the connection).
-    if disconnecting {
-        if let Some(mut sink) = sink {
-            let disconnect = AgentDisconnect {
-                status_code: 0,
-                message: "clean shutdown".into(),
-            };
-            let _ = sink.send(Box::new(disconnect)).await;
-        }
+    if disconnecting && let Some(mut sink) = sink {
+        let disconnect = AgentDisconnect {
+            status_code: 0,
+            message: "clean shutdown".into(),
+        };
+        let _ = sink.send(Box::new(disconnect)).await;
     }
 }
 
@@ -311,19 +309,20 @@ where
     async fn send(self: Arc<Self>, ack: AckFrame, inflight: InflightGuard) {
         // Only the reader and this frame own the writer on an idle connection.
         // Backlogged and pipelined ACKs use the batching queue.
-        if Arc::strong_count(&self) <= 2 && self.queue.capacity() == ACK_CHANNEL_CAP {
-            if let Ok(mut sink) = self.sink.try_lock() {
-                // A slow peer may delay flush. It owns only this connection's
-                // sink, so the frame no longer counts as in flight.
-                drop(inflight);
-                if let Some(writer) = sink.as_mut() {
-                    if let Err(e) = write_ack_batch(writer, ack, None).await {
-                        tracing::error!(error = %e, "failed to write ACK");
-                        *sink = None;
-                    }
-                }
-                return;
+        if Arc::strong_count(&self) <= 2
+            && self.queue.capacity() == ACK_CHANNEL_CAP
+            && let Ok(mut sink) = self.sink.try_lock()
+        {
+            // A slow peer may delay flush. It owns only this connection's
+            // sink, so the frame no longer counts as in flight.
+            drop(inflight);
+            if let Some(writer) = sink.as_mut()
+                && let Err(e) = write_ack_batch(writer, ack, None).await
+            {
+                tracing::error!(error = %e, "failed to write ACK");
+                *sink = None;
             }
+            return;
         }
         let _ = self.queue.send(ack).await;
     }

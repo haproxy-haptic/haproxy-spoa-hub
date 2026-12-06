@@ -3,7 +3,8 @@ name = "haproxy-spoa-hub"
 version = "0.13.1-rc.10"
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+# notify 9 requires Rust 1.91; the plugin API keeps the workspace MSRV.
+rust-version = "1.91"
 description = "A dynamic plugin hub for HAProxy SPOE agents"
 
 [lib]
@@ -42,7 +43,7 @@ thiserror = "2"
 # File-watch on the --config argument so HAPTIC pushing a new config
 # triggers reload without needing SIGHUP. See `config_watcher` module
 # for why we watch the *parent directory* rather than the file path.
-notify = "8"
+notify = "9"
 # Fatal-signal backtrace capture (SIGSEGV / SIGABRT / SIGBUS / SIGILL /
 # SIGFPE). Uses libc::backtrace + backtrace_symbols_fd from a signal-
 # safe sigaction handler; pulled in for the raw FFI bindings.

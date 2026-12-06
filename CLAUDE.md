@@ -29,7 +29,7 @@ cd tests/integration && make test    # Docker integration tests (SIGTERM, SIGHUP
 
 ## Rust Conventions
 
-- Edition 2024, MSRV 1.86
+- Edition 2024, MSRV 1.86 (plugin API and examples), 1.91 (hub)
 - `clippy::pedantic` enabled as warnings at workspace level
 - `rustfmt.toml`: max_width = 100
 - Error types: `thiserror::Error` for library errors, `anyhow` in main/tests

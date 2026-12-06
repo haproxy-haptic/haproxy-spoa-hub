@@ -63,19 +63,18 @@ fn spawn_with<T: Send + 'static>(
     primary: Option<&'static Primary>,
     work: impl FnOnce(Option<Lease>) -> T + Send + 'static,
 ) -> JoinHandle<T> {
-    if let Some(primary) = primary {
-        if primary
+    if let Some(primary) = primary
+        && primary
             .busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
-        {
-            let lease = Lease(&primary.busy);
-            let caller = Handle::current();
-            return primary.handle.spawn_blocking(move || {
-                let _context = caller.enter();
-                work(Some(lease))
-            });
-        }
+    {
+        let lease = Lease(&primary.busy);
+        let caller = Handle::current();
+        return primary.handle.spawn_blocking(move || {
+            let _context = caller.enter();
+            work(Some(lease))
+        });
     }
     tokio::task::spawn_blocking(move || work(None))
 }
