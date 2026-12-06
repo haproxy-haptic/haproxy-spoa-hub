@@ -94,6 +94,10 @@ async fn burst(
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
+    // Buffer the frames into one write, so the hub reads them all at once, as
+    // it would read a backlog HAProxy pipelined. A frame still in the socket
+    // when the hub stops reading counts its age from a later read.
+    let stream = tokio::io::BufWriter::new(stream);
     let mut client = common::spop_client::SpopClient::handshake(stream)
         .await
         .expect("handshake failed");
