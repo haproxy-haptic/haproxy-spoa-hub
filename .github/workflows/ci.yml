@@ -57,7 +57,7 @@ jobs:
 
   markdown-lint:
     runs-on: ubuntu-24.04
-    container: node:24-alpine
+    container: node:26-alpine
     defaults:
       run:
         shell: sh
