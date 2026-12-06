@@ -71,7 +71,7 @@ impl Drop for InflightGuard {
 /// [`crate::frame_admission`]). When a plugin is at its admission limit the frame
 /// waits in the hub for a slot while the read loop goes on reading, so the
 /// frames pipelined behind it reach the hub, and start their deadline, when the
-/// peer sends them. Up to [`MAX_WAITING_FRAMES`] frames of a connection wait;
+/// peer sends them. Up to 256 frames of a connection wait;
 /// beyond that a frame goes ahead without its slots and dispatch admits it as
 /// usual (`overloaded` when the plugin's queue is full).
 ///
