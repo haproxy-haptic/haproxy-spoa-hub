@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Frames pipelined behind a frame that waits for a full plugin no longer sit unread in the socket. A connection's read loop stopped reading while a frame waited for a plugin slot, so during a burst the frames behind it aged in the socket while HAProxy's `timeout processing` ran, looked fresh to `frame_deadline_ms` when the hub finally read them, and were evaluated and answered after HAProxy had given up; the hub's own metrics showed them as fast. A frame now waits for its slot in the hub, in arrival order, while the read loop goes on reading, so the deadline counts from about when HAProxy sent the frame and frames past it are answered at once without actions. Up to 256 frames per connection wait; further frames are admitted like any call to a full plugin and answered `overloaded` when its queue is full (#27).
+
 ## [0.13.1-rc.9] - 2026-12-06
 
 ### Added

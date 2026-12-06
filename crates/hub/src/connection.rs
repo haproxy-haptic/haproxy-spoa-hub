@@ -1,7 +1,10 @@
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Instant;
 
-use futures::{SinkExt, StreamExt, stream::SplitStream};
+use futures::{SinkExt, StreamExt};
 use spop::{
     MAX_FRAME_SIZE_LIMIT, SpopFrame,
     actions::Action,
@@ -9,16 +12,22 @@ use spop::{
     frames::{Ack, AgentDisconnect, AgentHello, FrameCapabilities},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Mutex, mpsc};
-use tokio_util::codec::Framed;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio_util::{codec::Framed, sync::CancellationToken};
 use tracing::Instrument;
 
 use haproxy_spoa_hub_plugin_api::SpoeMessage;
 
 /// Buffer depth for the per-connection ACK writer channel. Completed ACKs queue
-/// here until the writer drains them; the plugins' admission limits bound how
-/// many can be outstanding, so this only needs headroom for a burst.
+/// here until the writer drains them; the plugins' admission limits and
+/// [`MAX_WAITING_FRAMES`] bound how many can be outstanding, so this only needs
+/// headroom for a burst.
 const ACK_CHANNEL_CAP: usize = 256;
+
+/// Most NOTIFY frames of one connection that wait in the hub for a plugin slot.
+/// Each holds its decoded request, at most the negotiated `max-frame-size`, so
+/// the cap bounds the memory a burst that outruns the plugins can take.
+const MAX_WAITING_FRAMES: usize = 256;
 
 use crate::{
     dispatch::{
@@ -58,11 +67,13 @@ impl Drop for InflightGuard {
 /// a registry swap (e.g., on SIGHUP) is picked up on the next message
 /// without interrupting the connection.
 ///
-/// Before spawning a NOTIFY frame's processing task the read loop reserves a
-/// slot of each plugin the frame starts with (see [`crate::frame_admission`]).
-/// When a plugin is at its admission limit the loop stops reading, the socket
-/// buffer fills, and the peer is backpressured — the excess queues in the peer's
-/// buffers (graceful) rather than being answered `overloaded`.
+/// Each NOTIFY frame takes a slot of each plugin it starts with (see
+/// [`crate::frame_admission`]). When a plugin is at its admission limit the frame
+/// waits in the hub for a slot while the read loop goes on reading, so the
+/// frames pipelined behind it reach the hub, and start their deadline, when the
+/// peer sends them. Up to [`MAX_WAITING_FRAMES`] frames of a connection wait;
+/// beyond that a frame goes ahead without its slots and dispatch admits it as
+/// usual (`overloaded` when the plugin's queue is full).
 ///
 /// `deadlines` say how long the peer waits for a NOTIFY frame's ACK
 /// (`HAProxy`'s `timeout processing`), counted from when the frame was read off
@@ -104,25 +115,20 @@ pub async fn handle_connection<S>(
     // all senders finish so AGENT-DISCONNECT follows the last ACK.
     let (ack_tx, writer) = spawn_ack_writer(sink);
 
+    // Frames waiting for a plugin slot, and the signal that stops their wait
+    // when the connection ends.
+    let waiting = Arc::new(Semaphore::new(MAX_WAITING_FRAMES));
+    let closing = CancellationToken::new();
     let mut disconnecting = false;
-    // One-frame look-ahead. While backpressured on a plugin's admission we still
-    // poll the reader so a HAPROXY-DISCONNECT or a connection close is acted on
-    // immediately instead of stalling behind the permit wait. Holding at most
-    // one frame keeps this from reading far ahead, which would defeat the
-    // socket-level backpressure.
-    let mut pending: Option<Received> = None;
 
     loop {
-        let Received { frame, at } = match pending.take() {
-            Some(received) => received,
-            None => match reader.next().await {
-                Some(Ok(frame)) => frame,
-                Some(Err(e)) => {
-                    tracing::error!(error = %e, "error reading frame");
-                    break;
-                }
-                None => break, // connection closed
-            },
+        let Received { frame, at } = match reader.next().await {
+            Some(Ok(frame)) => frame,
+            Some(Err(e)) => {
+                tracing::error!(error = %e, "error reading frame");
+                break;
+            }
+            None => break, // connection closed
         };
 
         match frame.frame_type() {
@@ -132,29 +138,40 @@ pub async fn handle_connection<S>(
                 break;
             }
             FrameType::Notify => {
-                // Reserve the frame's plugin slots before spawning (backpressure
-                // and disconnect handling live in `reserve_plugin_slots`). The
-                // frame is dispatched against the registry snapshot its slots
-                // were taken from.
+                // The frame is dispatched against the registry snapshot its
+                // slots are taken from.
                 let snapshot = registry.load_full();
                 let deadline = deadlines
                     .for_frame(frame.as_ref())
                     .map(|d| tokio::time::Instant::from_std(at + d));
                 let mut admission = FrameAdmission::for_frame(frame.as_ref(), &snapshot, deadline);
-                match reserve_plugin_slots(&mut admission, &mut reader).await {
-                    Reservation::Ready => {}
-                    Reservation::ReadyWithPending(held) => {
-                        // A NOTIFY arrived while we waited: process it next.
-                        pending = Some(held);
+                let slots = if admission.try_reserve() {
+                    Slots::Held(admission)
+                } else if let Ok(place) = Arc::clone(&waiting).try_acquire_owned() {
+                    let mut wait =
+                        Box::pin(wait_for_plugin_slots(admission, closing.clone(), place));
+                    // Poll once here to join each plugin's queue before the
+                    // next frame does, so frames get their slots in arrival
+                    // order.
+                    match poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx))).await {
+                        Poll::Ready(Some(admission)) => Slots::Held(admission),
+                        Poll::Ready(None) => continue,
+                        Poll::Pending => Slots::Waiting(wait),
                     }
-                    Reservation::Disconnect => {
-                        disconnecting = true;
-                        break;
-                    }
-                    Reservation::Stop => break,
-                }
+                } else {
+                    // Beyond the cap a frame goes ahead without its slots, and
+                    // dispatch admits it like any call to a full plugin.
+                    Slots::Held(admission)
+                };
                 let ack_tx = ack_tx.clone();
                 tokio::spawn(crate::frame_execution::run(async move {
+                    let admission = match slots {
+                        Slots::Held(admission) => admission,
+                        Slots::Waiting(wait) => match wait.await {
+                            Some(admission) => admission,
+                            None => return,
+                        },
+                    };
                     let inflight = InflightGuard::new();
                     let ack = handle_notify_frame(frame, &snapshot, admission).await;
                     ack_tx.send(Box::new(ack), inflight).await;
@@ -165,6 +182,10 @@ pub async fn handle_connection<S>(
             }
         }
     }
+
+    // Nobody waits for the replies to frames still waiting for a slot. Frames
+    // already running finish, and their ACKs drain below.
+    closing.cancel();
 
     // Stop feeding the writer. It drains and flushes every remaining ACK once
     // all in-flight tasks (each holding an `ack_tx` clone) have completed, then
@@ -185,67 +206,31 @@ pub async fn handle_connection<S>(
     }
 }
 
-/// Outcome of reserving a NOTIFY frame's plugin slots while staying responsive
-/// to a disconnect/close that arrives while backpressured.
-enum Reservation {
-    /// Every slot is held; process the current frame.
-    Ready,
-    /// Every slot is held and a NOTIFY frame arrived while waiting — the caller
-    /// holds it for the next iteration (one-frame look-ahead).
-    ReadyWithPending(Received),
-    /// `HAProxy` sent a clean disconnect while we were backpressured.
-    Disconnect,
-    /// The connection closed; stop the read loop.
-    Stop,
+/// A NOTIFY frame's plugin slots: taken (or given up on), or still awaited.
+enum Slots {
+    Held(FrameAdmission),
+    Waiting(Pin<Box<dyn Future<Output = Option<FrameAdmission>> + Send>>),
 }
 
-/// Reserve the plugin slots a NOTIFY frame needs.
-///
-/// Fast path: every slot is free and taken immediately. Slow path (a plugin is
-/// at its admission limit): the read loop is backpressured, so we `select!` the
-/// reservation against the reader — a HAPROXY-DISCONNECT or connection close is
-/// acted on immediately instead of stalling behind the wait, and a NOTIFY that
-/// arrives meanwhile is held one deep. `biased` makes a completed reservation
-/// always win, preserving the backpressure. The wait-time tail is recorded on
-/// the slow path.
-async fn reserve_plugin_slots<S>(
-    admission: &mut FrameAdmission,
-    reader: &mut SplitStream<Framed<S, ReceivedCodec>>,
-) -> Reservation
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    if admission.try_reserve() {
-        return Reservation::Ready;
-    }
-
+/// Wait for the plugin slots of a frame that could not take them at once,
+/// holding `place` among the connection's waiting frames meanwhile. Returns
+/// `None` when the connection ended first: the frame is dropped without an ACK
+/// and the slots it took are returned.
+async fn wait_for_plugin_slots(
+    mut admission: FrameAdmission,
+    closing: CancellationToken,
+    place: OwnedSemaphorePermit,
+) -> Option<FrameAdmission> {
     metrics::record_backpressure_wait();
     let wait_start = Instant::now();
-    let next = tokio::select! {
+    tokio::select! {
         biased;
         () = admission.reserve() => {
             metrics::record_backpressure_wait_seconds(wait_start.elapsed());
-            return Reservation::Ready;
+            drop(place);
+            Some(admission)
         }
-        next = reader.next() => next,
-    };
-    match next {
-        None => Reservation::Stop, // connection closed
-        Some(Err(e)) => {
-            tracing::error!(error = %e, "error reading frame while backpressured");
-            Reservation::Stop
-        }
-        Some(Ok(f)) if f.frame.frame_type() == &FrameType::HaproxyDisconnect => {
-            tracing::debug!("HAProxy disconnected (while backpressured)");
-            Reservation::Disconnect
-        }
-        // A NOTIFY arrived while we waited: finish the current frame's
-        // reservation and hand the new frame back to hold one deep.
-        Some(Ok(f)) => {
-            admission.reserve().await;
-            metrics::record_backpressure_wait_seconds(wait_start.elapsed());
-            Reservation::ReadyWithPending(f)
-        }
+        () = closing.cancelled() => None,
     }
 }
 

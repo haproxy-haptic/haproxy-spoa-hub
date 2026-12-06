@@ -102,18 +102,15 @@ fn describe_metrics() {
     );
     describe_counter!(
         "spoa_backpressure_waits_total",
-        "Times a connection read loop had to wait for a plugin admission slot \
-         before reading the next frame — i.e. HAProxy was backpressured. A rising \
-         rate means a plugin is at its concurrency limit and load is held back in \
-         HAProxy."
+        "NOTIFY frames that found a plugin at its concurrency limit and waited \
+         in the hub for an admission slot. The connection keeps reading the frames \
+         behind a waiting one. A rising rate means a plugin is at its limit."
     );
     describe_histogram!(
         "spoa_backpressure_wait_seconds",
-        "How long a connection read loop blocked waiting for a plugin admission \
-         slot (observed only when a plugin was at its limit, so it is the wait tail, \
-         not a per-frame latency). Frames behind the waiting one on the same \
-         connection wait in the socket as well. Pairs with \
-         spoa_backpressure_waits_total (the count)."
+        "How long a NOTIFY frame waited for a plugin admission slot (observed \
+         only when a plugin was at its limit, so it is the wait tail, not a \
+         per-frame latency). Pairs with spoa_backpressure_waits_total (the count)."
     );
     describe_histogram!(
         "spoa_ack_flush_duration_seconds",
@@ -407,15 +404,14 @@ pub fn record_inflight_delta(delta: f64) {
     gauge!("spoa_inflight_frames").increment(delta);
 }
 
-/// Count one backpressure event: a read loop blocked waiting for a plugin
-/// admission slot (the plugin was at its limit), so the peer was held off reading.
+/// Count one frame that waits for a plugin admission slot (the plugin was at its
+/// limit).
 pub fn record_backpressure_wait() {
     counter!("spoa_backpressure_waits_total").increment(1);
 }
 
-/// Record how long a read loop blocked before it obtained its frame's plugin
-/// admission slots. Observed only on the backpressured path, so this is the
-/// wait-time tail.
+/// Record how long a frame waited for its plugin admission slots. Observed only
+/// for frames that had to wait, so this is the wait-time tail.
 pub fn record_backpressure_wait_seconds(duration: Duration) {
     histogram!("spoa_backpressure_wait_seconds").record(duration.as_secs_f64());
 }

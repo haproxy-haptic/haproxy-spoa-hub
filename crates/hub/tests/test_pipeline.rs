@@ -141,15 +141,14 @@ async fn test_disconnect_drains_inflight_frames() {
     let _ = std::fs::remove_file(&socket_path);
 }
 
-/// The plugin's admission limit bounds concurrency and backpressures.
+/// The plugin's admission limit bounds concurrency; the excess waits.
 ///
 /// With a plugin limit of 2 and no queue, four pipelined 50 ms frames must
 /// process at most two at a time — so they complete in ~2 waves (~100 ms), not
 /// ~50 ms (all four at once) and not ~200 ms (fully serial) — and every one is
-/// served: the read loop stops reading and backpressures HAProxy instead of
-/// answering the excess `overloaded`.
+/// served: the excess waits for a slot instead of being answered `overloaded`.
 #[tokio::test]
-async fn test_plugin_limit_backpressures() {
+async fn test_plugin_limit_bounds_concurrency() {
     let socket_path = common::unique_sock("gate");
 
     let mut cfg = common::delay_config("delay", "check-gate", 2000);
@@ -189,10 +188,10 @@ async fn test_plugin_limit_backpressures() {
     );
 
     // >= ~2 waves: a limit of 2 must have prevented all four running at once
-    // (which would be ~50 ms). This is the backpressure taking effect.
+    // (which would be ~50 ms). This is the plugin limit taking effect.
     assert!(
         elapsed >= Duration::from_millis(80),
-        "limit=2 must bound concurrency to two (~2 waves), took {elapsed:?} (no backpressure?)"
+        "limit=2 must bound concurrency to two (~2 waves), took {elapsed:?} (limit ignored?)"
     );
     // ...but still ran two concurrently, so well under the ~200 ms serial time.
     assert!(
@@ -203,18 +202,17 @@ async fn test_plugin_limit_backpressures() {
     common::cleanup(client, server, Some(&socket_path)).await;
 }
 
-/// A HAPROXY-DISCONNECT arriving while the read loop is backpressured on a full
-/// plugin must be acted on promptly, not stalled behind the slot wait.
+/// A HAPROXY-DISCONNECT arriving while frames wait for a full plugin must be
+/// acted on promptly, not stalled behind the slot wait.
 ///
-/// With a plugin limit of 1, the first frame takes the slot and the rest back
-/// up. The loop, parked waiting for a slot, still watches the reader — so when
-/// the disconnect arrives it winds down instead of FIFO-processing every
-/// backed-up frame first. The already-running frame's ACK is still delivered;
-/// the backpressured frames are dropped. (Contrast test_disconnect_drains_
-/// inflight_frames, where a large limit means nothing is backpressured and all
-/// ACKs land.)
+/// With a plugin limit of 1, the first frame takes the slot and the rest wait.
+/// The read loop keeps reading, so when the disconnect arrives it winds down
+/// instead of processing every waiting frame first. The already-running
+/// frame's ACK is still delivered; the waiting frames are dropped. (Contrast
+/// test_disconnect_drains_inflight_frames, where a large limit means nothing
+/// waits and all ACKs land.)
 #[tokio::test]
-async fn test_disconnect_while_backpressured_is_prompt() {
+async fn test_disconnect_while_frames_wait_is_prompt() {
     let socket_path = common::unique_sock("bp-disconnect");
 
     let mut cfg = common::delay_config("delay", "check-bpd", 2000);
@@ -241,17 +239,17 @@ async fn test_disconnect_while_backpressured_is_prompt() {
         acks >= 1,
         "in-flight frame's ACK must be delivered, got {acks}"
     );
-    // ...but the disconnect was caught mid-backpressure, so the remaining
-    // frames were dropped rather than FIFO-processed (which would yield N acks).
+    // ...but the disconnect arrived while the rest waited, so they were
+    // dropped rather than processed in order (which would yield N acks).
     assert!(
         acks < N as usize,
-        "backpressured frames must be dropped on disconnect, got {acks}/{N} acks (stalled?)"
+        "waiting frames must be dropped on disconnect, got {acks}/{N} acks (stalled?)"
     );
 
     let shutdown = tokio::time::timeout(Duration::from_secs(2), server).await;
     assert!(
         shutdown.is_ok(),
-        "server hung after disconnect while backpressured"
+        "server hung after disconnect while frames waited"
     );
     assert!(shutdown.unwrap().is_ok(), "server task panicked");
 
