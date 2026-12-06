@@ -387,7 +387,10 @@ mod tests {
         config.timeout_ms = Some(500);
         let loaded = load_plugin(&plugin_dir, &config, 100).unwrap();
         assert_eq!(loaded.name, "noop");
-        assert!(!loaded.version.is_empty());
+        assert!(
+            !loaded.version.is_empty(),
+            "plugin version must not be empty"
+        );
         assert_eq!(loaded.timeout, Duration::from_millis(500));
     }
 

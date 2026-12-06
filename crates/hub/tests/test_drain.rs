@@ -12,7 +12,7 @@
 //! elsewhere; here we go straight at `drain_all` with a known
 //! registry state.
 //!
-//! Single test, not three: the drainable plugin's IN_FLIGHT counter
+//! Single test, not three: the drainable plugin's `IN_FLIGHT` counter
 //! is a module-level static (process-scoped because dlopen on the
 //! same .so reuses the handle). Splitting into per-scenario tests
 //! that run in parallel via `#[tokio::test]` would race on that
@@ -61,8 +61,7 @@ async fn drain_semantics() {
         assert!(results[0].1, "quiescent registry should drain cleanly");
         assert!(
             elapsed < Duration::from_millis(100),
-            "drain_all on quiescent registry should return ~immediately, took {:?}",
-            elapsed
+            "drain_all on quiescent registry should return ~immediately, took {elapsed:?}"
         );
     }
 
@@ -90,18 +89,15 @@ async fn drain_semantics() {
 
         assert!(
             results.iter().all(|(_, drained)| *drained),
-            "expected clean drain, got {:?}",
-            results
+            "expected clean drain, got {results:?}"
         );
         assert!(
             elapsed >= Duration::from_millis(80),
-            "drain should have waited for in-flight work (took {:?})",
-            elapsed
+            "drain should have waited for in-flight work (took {elapsed:?})"
         );
         assert!(
             elapsed < Duration::from_millis(500),
-            "drain should have completed before the 500ms budget elapsed (took {:?})",
-            elapsed
+            "drain should have completed before the 500ms budget elapsed (took {elapsed:?})"
         );
     }
 
@@ -127,18 +123,15 @@ async fn drain_semantics() {
         assert_eq!(results.len(), 1);
         assert!(
             !results[0].1,
-            "expected forced shutdown (drained=false), got {:?}",
-            results
+            "expected forced shutdown (drained=false), got {results:?}"
         );
         assert!(
             elapsed >= Duration::from_millis(40),
-            "drain should have waited at least until the timeout (took {:?})",
-            elapsed
+            "drain should have waited at least until the timeout (took {elapsed:?})"
         );
         assert!(
             elapsed < Duration::from_millis(200),
-            "drain should NOT have waited for the full in-flight duration (took {:?})",
-            elapsed
+            "drain should NOT have waited for the full in-flight duration (took {elapsed:?})"
         );
 
         // Let the 500ms background thread finish before the test

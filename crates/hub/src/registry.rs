@@ -685,7 +685,11 @@ mod tests {
         )
         .await;
         assert!(report.quiesced_cleanly);
-        assert!(report.drain_results.is_empty());
+        assert!(
+            report.drain_results.is_empty(),
+            "{:?}",
+            report.drain_results
+        );
         assert_eq!(report.retire_duration, Duration::ZERO);
     }
 

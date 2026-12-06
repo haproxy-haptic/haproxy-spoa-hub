@@ -659,7 +659,7 @@ mod tests {
         }]);
         let resp = validate_request(&req, &PluginMap::new());
         assert_eq!(resp.result, ValidationResult::Valid);
-        assert!(resp.errors.is_empty());
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
     }
 
     #[test]
@@ -710,7 +710,7 @@ mod tests {
         let resp = validate_request(&req, &PluginMap::new());
 
         assert_eq!(resp.result, ValidationResult::Error);
-        assert!(!resp.errors.is_empty());
+        assert!(!resp.errors.is_empty(), "expected validation errors");
     }
 
     #[test]

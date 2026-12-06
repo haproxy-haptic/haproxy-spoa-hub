@@ -84,6 +84,7 @@ mod tests {
     use super::*;
     #[test]
     fn serial_calls_reuse_primary_and_detached_work_leaves_overflow_available() {
+        static LOCAL: OnceLock<Primary> = OnceLock::new();
         let primary_rt = Builder::new_current_thread()
             .max_blocking_threads(1)
             .build()
@@ -93,7 +94,6 @@ mod tests {
             .max_blocking_threads(1)
             .build()
             .unwrap();
-        static LOCAL: OnceLock<Primary> = OnceLock::new();
         let primary = LOCAL.get_or_init(|| Primary {
             handle: primary_rt.handle().clone(),
             busy: AtomicBool::new(false),

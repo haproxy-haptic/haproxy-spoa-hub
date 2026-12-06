@@ -161,8 +161,8 @@ mod tests {
         let r = ValidateResponse::from_diagnostics(Vec::new(), Vec::new());
         assert_eq!(r.result, ValidationResult::Valid);
         assert_eq!(r.protocol_version, PROTOCOL_VERSION);
-        assert!(r.warnings.is_empty());
-        assert!(r.errors.is_empty());
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
 
         // Only warnings → warning
         let r = ValidateResponse::from_diagnostics(
@@ -198,7 +198,7 @@ mod tests {
     fn protocol_error_produces_single_error_diagnostic() {
         let r = ValidateResponse::protocol_error("bad");
         assert_eq!(r.result, ValidationResult::Error);
-        assert!(r.warnings.is_empty());
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert_eq!(r.errors.len(), 1);
         assert_eq!(r.errors[0].path, "");
         assert_eq!(r.errors[0].line, 0);
