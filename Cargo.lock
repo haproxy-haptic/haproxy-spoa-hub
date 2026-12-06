@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "haproxy-spoa-hub"
-version = "0.13.1-rc.8"
+version = "0.13.1-rc.9"
 dependencies = [
  "abi_stable",
  "anyhow",
