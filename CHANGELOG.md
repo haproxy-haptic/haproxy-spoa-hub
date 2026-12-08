@@ -7,81 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.13.1-rc.11] - 2026-12-06
+## [0.13.1] - 2026-12-08
 
 ### Added
 
 - `spoa_frame_receive_delay_seconds` and `spoa_frame_reply_delay_seconds` histograms, labelled by `message`: how long a frame took from HAProxy starting to process its message until the hub read it, and until the hub flushed its ACK. HAProxy's `timeout processing` starts before it has a connection to the hub, so connection setup and queueing in HAProxy count against it while the hub's own latency metrics and frame deadlines start at the read; these show the part the hub never saw. Recorded for messages that carry the new `hub.started_us` argument (`hub.started_us=date(0,us)`), which, like every `hub.*` argument, plugins never see. Measurement only: frame deadlines still count from the read.
-
-## [0.13.1-rc.10] - 2026-12-06
-
-### Fixed
-
-- Frames pipelined behind a frame that waits for a full plugin no longer sit unread in the socket. A connection's read loop stopped reading while a frame waited for a plugin slot, so during a burst the frames behind it aged in the socket while HAProxy's `timeout processing` ran, looked fresh to `frame_deadline_ms` when the hub finally read them, and were evaluated and answered after HAProxy had given up; the hub's own metrics showed them as fast. A frame now waits for its slot in the hub, in arrival order, while the read loop goes on reading, so the deadline counts from about when HAProxy sent the frame and frames past it are answered at once without actions. Up to 256 frames per connection wait; further frames are admitted like any call to a full plugin and answered `overloaded` when its queue is full (#27).
-
-## [0.13.1-rc.9] - 2026-12-06
-
-### Added
-
 - `frame_deadline_ms` on `[[listeners]]`: set it to HAProxy's `timeout processing`, and a NOTIFY frame older than that when it is due to run a plugin is answered with an ACK without actions instead of being evaluated. HAProxy discards a late ACK, so frames that backed up behind a full plugin no longer take plugin time from the frames HAProxy still waits for and make them miss the timeout too. A frame's age counts from when the hub read it off the socket, and a plugin call is cut off at the frame's deadline. `frame_deadline_ms_by_message` sets it per SPOE message, for agents with different processing timeouts that share a listener. Unset or `0` keeps evaluating every frame (#24).
 - The `spoa_messages_expired_total` counter, labelled by `message`, counts the messages not evaluated because their frame passed its deadline.
 
-### Security
+### Changed
 
-- Update quinn-proto to 0.11.19 and rand to 0.9.5 for RUSTSEC advisories (#25).
-
-## [0.13.1-rc.8] - 2026-12-05
-
-### Fixed
-
-- A burst of frames runs up to each plugin's own concurrency limit. A connection's read loop now reserves a slot of the plugins a NOTIFY frame starts with before it reads the next frame, instead of a permit of a process-wide gate sized to `available_parallelism()` (the node's cores in a container without a CPU limit). A call holds its slot for its wall time, which is several times its CPU time, so that gate filled while the CPU was mostly idle and the plugins had free slots; the burst waited in the socket until HAProxy's processing timeout and those requests got no verdict. Where a plugin's limit was below the core count, the gate let more frames through than the plugin admitted and they were answered `overloaded`. A plugin at its limit, fixed or adaptive, now backpressures HAProxy, for at most the plugin's `queue_timeout_ms` or `timeout_ms`, so a plugin whose calls hang can't stall a connection (#22).
+- Release builds train profile-guided optimization on SPOE requests for AMD64, ARM64 and ARMv7.
+- Update SPOP to 0.14.0. The hub reads NOTIFY names and values from the decoded frame and borrows the parsed HELLO during negotiation.
+- Repeated plugin metrics reuse registered Prometheus counters, gauges, and histograms on each worker.
+- Single-CPU hubs reuse one blocking worker for serial plugin calls under sustained load. Concurrent and timed-out work retains access to the remaining configured slots.
+- Plugin metrics reuse recent owned metric keys and their precomputed hashes on each worker.
+- The hub warms one blocking worker at startup. Serial plugin traffic can reuse its engine caches, and Tokio starts additional workers on demand up to the configured ceiling.
+- The hub image uses jemalloc for the daemon and its dynamically loaded plugins.
+- A standalone plugin can send its reply directly from the worker that completes its call, reducing the time HAProxy waits for the ACK.
+- Development and releases moved to GitHub (`https://github.com/haproxy-haptic/haproxy-spoa-hub`); GitLab is a read-only mirror. Release assets are published on GitHub Releases and the container image at `ghcr.io/haproxy-haptic/haproxy-spoa-hub`.
+- The connection is held to the `max-frame-size` the handshake settled on (`spop` 0.12). Both directions previously ran at the 1 MiB backstop for the whole connection, so a peer could send frames far above what it announced, and an oversized ACK left the hub as an opaque teardown by HAProxy instead of a local error.
 
 ### Removed
 
 - The `spoa_inflight_gate_capacity` metric. `spoa_backpressure_waits_total` and `spoa_backpressure_wait_seconds` now count waits for a plugin slot.
 
-## [0.13.1-rc.7] - 2026-11-27
-
 ### Fixed
 
+- Frames pipelined behind a frame that waits for a full plugin no longer sit unread in the socket. A connection's read loop stopped reading while a frame waited for a plugin slot, so during a burst the frames behind it aged in the socket while HAProxy's `timeout processing` ran, looked fresh to `frame_deadline_ms` when the hub finally read them, and were evaluated and answered after HAProxy had given up; the hub's own metrics showed them as fast. A frame now waits for its slot in the hub, in arrival order, while the read loop goes on reading, so the deadline counts from about when HAProxy sent the frame and frames past it are answered at once without actions. Up to 256 frames per connection wait; further frames are admitted like any call to a full plugin and answered `overloaded` when its queue is full (#27).
+- A burst of frames runs up to each plugin's own concurrency limit. A connection's read loop now reserves a slot of the plugins a NOTIFY frame starts with before it reads the next frame, instead of a permit of a process-wide gate sized to `available_parallelism()` (the node's cores in a container without a CPU limit). A call holds its slot for its wall time, which is several times its CPU time, so that gate filled while the CPU was mostly idle and the plugins had free slots; the burst waited in the socket until HAProxy's processing timeout and those requests got no verdict. Where a plugin's limit was below the core count, the gate let more frames through than the plugin admitted and they were answered `overloaded`. A plugin at its limit, fixed or adaptive, now backpressures HAProxy, for at most the plugin's `queue_timeout_ms` or `timeout_ms`, so a plugin whose calls hang can't stall a connection (#22).
 - Adaptive concurrency keeps a plugin's limit while it is application-limited (fewer than half its permits in use), as Netflix's Gradient2 does. Before, a slow call shrank the limit even then, so under light load it fell to about 4 and the next burst got `overloaded` (#20).
-
-## [0.13.1-rc.6] - 2026-11-27
-
-### Changed
-
-- Release builds train profile-guided optimization on SPOE requests for AMD64, ARM64 and ARMv7.
-
-## [0.13.1-rc.5] - 2026-11-20
-
-- Update SPOP to 0.14.0. The hub reads NOTIFY names and values from the decoded frame and borrows the parsed HELLO during negotiation.
-
-## [0.13.1-rc.4] - 2026-11-20
-
-- Repeated plugin metrics reuse registered Prometheus counters, gauges, and histograms on each worker.
-
-## [0.13.1-rc.3] - 2026-11-20
-
-- Single-CPU hubs reuse one blocking worker for serial plugin calls under sustained load. Concurrent and timed-out work retains access to the remaining configured slots.
-- Plugin metrics reuse recent owned metric keys and their precomputed hashes on each worker.
-
-## [0.13.1-rc.2] - 2026-11-20
-
-- The hub warms one blocking worker at startup. Serial plugin traffic can reuse its engine caches, and Tokio starts additional workers on demand up to the configured ceiling.
-- The hub image uses jemalloc for the daemon and its dynamically loaded plugins.
-
-## [0.13.1-rc.1] - 2026-11-19
-
-### Fixed
-
 - Keep the only plugin worker available for requests on one-CPU deployments while watching configuration or rendering metrics.
 - Bound validator connections, buffered request bytes, concurrent requests weighted by input size, and plugin fan-out; timed-out compilations retain their capacity until they finish.
 
-### Changed
+### Security
 
-- A standalone plugin can send its reply directly from the worker that completes its call, reducing the time HAProxy waits for the ACK.
-- Development and releases moved to GitHub (`https://github.com/haproxy-haptic/haproxy-spoa-hub`); GitLab is a read-only mirror. Release assets are published on GitHub Releases and the container image at `ghcr.io/haproxy-haptic/haproxy-spoa-hub`.
-- The connection is held to the `max-frame-size` the handshake settled on (`spop` 0.12). Both directions previously ran at the 1 MiB backstop for the whole connection, so a peer could send frames far above what it announced, and an oversized ACK left the hub as an opaque teardown by HAProxy instead of a local error.
+- Update quinn-proto to 0.11.19 and rand to 0.9.5 for RUSTSEC advisories (#25).
+- Update serde_json to 1.0.157 for RUSTSEC-2026-0649 (#33).
 
 ## [0.13.0] - 2026-08-16
 

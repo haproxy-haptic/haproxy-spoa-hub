@@ -1,6 +1,6 @@
 [package]
 name = "haproxy-spoa-hub"
-version = "0.13.1-rc.11"
+version = "0.13.1"
 edition.workspace = true
 license.workspace = true
 # notify 9 requires Rust 1.91; the plugin API keeps the workspace MSRV.
