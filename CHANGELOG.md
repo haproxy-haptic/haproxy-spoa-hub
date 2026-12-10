@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-10
+
 ### Added
 
 - `GET /ready` on `metrics_addr` answers `200` only when the hub runs the content currently in the `--config` file with every configured plugin loaded, and `503` with the reason otherwise. A pod whose hub rejected a pushed config, for example one naming a missing plugin library, and kept serving the previous one no longer looks ready.
