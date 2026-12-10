@@ -51,7 +51,11 @@ pub fn spawn(
                         }
                     });
                 }
-                Err(e) => tracing::warn!(error = %e, "metrics listener accept failed"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "metrics listener accept failed");
+                    // EMFILE fails at once; don't spin the runtime's only worker.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
             }
         }
     });
