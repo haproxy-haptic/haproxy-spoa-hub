@@ -151,7 +151,7 @@ message's execution plan still publishes a host-owned status: `ok`, `error`,
 | `plugin_dir` | string | yes | — | Path to directory containing plugin `.so` files |
 | `default_timeout_ms` | integer | no | 100 | Default per-plugin execution timeout |
 | `log_level` | string | no | `"info"` | Log level (`RUST_LOG` syntax) |
-| `metrics_addr` | string | no | disabled | Prometheus endpoint bind address (e.g., `"0.0.0.0:9090"`) |
+| `metrics_addr` | string | no | disabled | Bind address of the Prometheus metrics and `/ready` endpoints (e.g., `"0.0.0.0:9090"`) |
 | `worker_threads` | integer | no | num CPUs | Tokio runtime worker threads |
 | `max_connections` | integer | no | unlimited | Maximum concurrent SPOP connections |
 | `blocking_thread_keep_alive_secs` | integer | no | 300 | How long idle blocking pool threads stay alive before being reaped. Higher values avoid thread re-creation overhead (~10-50µs) on bursty traffic. Tokio's built-in default is 10 seconds. |
@@ -542,6 +542,23 @@ metrics_addr = "0.0.0.0:9090"
 | `spoa_plugin_skips_total` | counter | `plugin` | Plugins skipped via `hub.skip_plugins` |
 
 All metrics carry a `service="haproxy-spoa-hub"` global label.
+
+### Readiness
+
+The same listener answers `GET /ready` with `200` when the hub runs the
+content currently in the `--config` file with every configured plugin loaded,
+and `503` with the reason otherwise: a reload that failed and kept the previous
+config, a changed file not yet reloaded, a plugin that failed to load, or an
+unreadable file. The `200` body names the applied config's SHA-256 digest. Use
+it as a Kubernetes readiness probe so a pod whose hub rejected a pushed config
+receives no traffic:
+
+```yaml
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: 9090
+```
 
 ## Development
 

@@ -1,4 +1,5 @@
 pub mod adaptive;
+pub mod applied_config;
 pub mod config;
 pub mod config_watcher;
 pub mod connection;
@@ -7,6 +8,7 @@ pub mod dispatch;
 pub mod frame_admission;
 mod frame_execution;
 pub mod frame_timing;
+pub mod http_server;
 pub mod listener;
 pub mod metrics;
 pub mod plugin;
