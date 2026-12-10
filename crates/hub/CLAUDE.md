@@ -66,6 +66,8 @@ the v1 baseline is read.
 | `plugin_loader.rs` | Drives `Plugin::load` with config, runs schema + `validate()` checks, calls `init()`, returns `LoadedPlugin` |
 | `validate/` | `--validate-socket` mode: a separate loader that skips `init()` purity contract, plus an orchestrator that dispatches per-file validation requests |
 | `metrics.rs` | Prometheus counters/histograms/gauges via `metrics` crate |
+| `http_server.rs` | HTTP listener on `metrics_addr`: `/ready`, `/health`, metrics on every other path |
+| `applied_config.rs` | Digest of the config content the active registry was built from; reload dedup and `/ready` |
 
 ## Commands
 

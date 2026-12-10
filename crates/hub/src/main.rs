@@ -6,10 +6,13 @@ use std::{
     time::Instant,
 };
 
+use anyhow::Context as _;
 use arc_swap::ArcSwap;
 use clap::Parser;
 use haproxy_spoa_hub::{
-    config, config_watcher, crash_handler, listener, metrics, plugin_loader, registry, validate,
+    applied_config::{self, AppliedConfig},
+    config, config_watcher, crash_handler, http_server, listener, metrics, plugin_loader, registry,
+    validate,
 };
 use tokio::{runtime, sync::Mutex};
 use tokio_util::sync::CancellationToken;
@@ -67,7 +70,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Load and validate configuration
-    let hub_config = config::HubConfig::load(&cli.config)?;
+    let config_bytes = std::fs::read(&cli.config)
+        .with_context(|| format!("failed to read config {}", cli.config.display()))?;
+    let hub_config = parse_config(&config_bytes)?;
     init_logging(&hub_config.log_level);
 
     // Build tokio runtime with configurable worker threads.
@@ -95,35 +100,41 @@ fn main() -> anyhow::Result<()> {
     }
     let rt = rt_builder.build()?;
 
-    let _exporter = if cli.check || cli.validate_socket.is_some() {
-        None
-    } else {
-        start_metrics(hub_config.metrics_addr)?
+    let applied = Arc::new(AppliedConfig::new(&cli.config));
+    let _exporter = match hub_config.metrics_addr {
+        Some(addr) if !cli.check && cli.validate_socket.is_none() => {
+            Some(start_metrics(addr, &applied)?)
+        }
+        _ => None,
     };
-    rt.block_on(async_main(cli, hub_config))
+    rt.block_on(async_main(cli, hub_config, &config_bytes, applied))
 }
 
-/// Prometheus renders each scrape with `spawn_blocking`. Give it one separate
-/// rendering slot so a slow plugin cannot starve scrapes (or vice versa).
-fn start_metrics(addr: Option<SocketAddr>) -> anyhow::Result<Option<runtime::Runtime>> {
-    let exporter = addr
-        .map(|_| {
-            runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .max_blocking_threads(1)
-                .thread_name("spoa-metrics")
-                .enable_all()
-                .build()
-        })
-        .transpose()?;
+/// Scrapes and readiness checks block, in `spawn_blocking`. Give them one
+/// separate slot so a slow plugin cannot starve them (or vice versa).
+fn start_metrics(
+    addr: SocketAddr,
+    applied: &Arc<AppliedConfig>,
+) -> anyhow::Result<runtime::Runtime> {
+    let exporter = runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .thread_name("spoa-metrics")
+        .enable_all()
+        .build()?;
     {
-        let _context = exporter.as_ref().map(runtime::Runtime::enter);
-        metrics::init_metrics(addr)?;
+        let _context = exporter.enter();
+        http_server::spawn(addr, metrics::init_metrics()?, Arc::clone(applied))?;
     }
     Ok(exporter)
 }
 
-async fn async_main(cli: Cli, hub_config: config::HubConfig) -> anyhow::Result<()> {
+async fn async_main(
+    cli: Cli,
+    hub_config: config::HubConfig,
+    config_bytes: &[u8],
+    applied: Arc<AppliedConfig>,
+) -> anyhow::Result<()> {
     tracing::info!(config = %cli.config.display(), "configuration loaded");
 
     if let Some(threads) = hub_config.worker_threads {
@@ -160,6 +171,10 @@ async fn async_main(cli: Cli, hub_config: config::HubConfig) -> anyhow::Result<(
     }
 
     tracing::info!(count = loaded.len(), "all plugins loaded");
+    applied.record(
+        config_bytes,
+        applied_config::failed_plugins(&hub_config.plugins, &loaded),
+    );
 
     // Warm the first dispatch thread. Tokio adds workers as simultaneous calls arrive.
     tokio::task::spawn_blocking(|| {}).await?;
@@ -178,7 +193,7 @@ async fn async_main(cli: Cli, hub_config: config::HubConfig) -> anyhow::Result<(
         shutdown_trigger.cancel();
     });
 
-    let watcher = setup_config_reload(&registry, &cli.config, &shutdown);
+    let watcher = setup_config_reload(&registry, &cli.config, &applied, &shutdown);
 
     // Start listeners (returns after shutdown + drain, or on bind failure)
     let result = listener::start_listeners(
@@ -277,6 +292,7 @@ async fn run_validator_mode(
 fn setup_config_reload(
     registry: &Arc<ArcSwap<registry::PluginRegistry>>,
     config_path: &Path,
+    applied: &Arc<AppliedConfig>,
     shutdown: &CancellationToken,
 ) -> Option<notify::RecommendedWatcher> {
     // Last-success timestamp shared by the reload paths and the
@@ -294,27 +310,13 @@ fn setup_config_reload(
     // cost; the serialised-retire invariant matters more.
     let reload_lock = Arc::new(Mutex::new(()));
 
-    // Content of the config file at the last successful load. Used by
-    // apply_reload() to skip reloads that would re-load byte-identical
-    // content — upstream controllers (HAPTIC) rewrite the file on every
-    // reconcile via atomic-rename, and the file-watch triggers
-    // unconditionally on any inode change. Without this dedup, every
-    // such rewrite tears down the in-flight plugin state (fire-and-
-    // forget dispatchers like the mirror plugin lose their background
-    // tokio tasks mid-request — observed as gateway-API conformance's
-    // HTTPRouteRequestMultipleMirrors timing out waiting for the mirror
-    // log to land). Starts as None so the very first SIGHUP / first
-    // file-watch event after startup always runs a real load (we don't
-    // know what's on disk vs the embedded startup config).
-    let last_reload_bytes: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-
     // SIGHUP trigger.
     #[cfg(unix)]
     {
         let registry = Arc::clone(registry);
         let config_path = config_path.to_path_buf();
         let last_success = Arc::clone(&last_reload_success);
-        let last_bytes = Arc::clone(&last_reload_bytes);
+        let applied = Arc::clone(applied);
         let reload_lock = Arc::clone(&reload_lock);
         tokio::spawn(async move {
             let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -326,7 +328,7 @@ fn setup_config_reload(
                     &registry,
                     &config_path,
                     &last_success,
-                    &last_bytes,
+                    &applied,
                     &reload_lock,
                 )
                 .await;
@@ -357,7 +359,7 @@ fn setup_config_reload(
         let registry = Arc::clone(registry);
         let config_path = config_path.to_path_buf();
         let last_success = Arc::clone(&last_reload_success);
-        let last_bytes = Arc::clone(&last_reload_bytes);
+        let applied = Arc::clone(applied);
         let reload_lock = Arc::clone(&reload_lock);
         tokio::spawn(async move {
             while watch_rx.recv().await.is_some() {
@@ -366,7 +368,7 @@ fn setup_config_reload(
                     &registry,
                     &config_path,
                     &last_success,
-                    &last_bytes,
+                    &applied,
                     &reload_lock,
                 )
                 .await;
@@ -425,72 +427,46 @@ async fn apply_reload(
     registry: &Arc<ArcSwap<registry::PluginRegistry>>,
     config_path: &Path,
     last_reload_success: &Arc<Mutex<Instant>>,
-    last_reload_bytes: &Arc<Mutex<Option<Vec<u8>>>>,
+    applied: &AppliedConfig,
     reload_lock: &Arc<Mutex<()>>,
 ) {
     let _guard = reload_lock.lock().await;
 
-    // Content-dedup. Reload tears down in-flight plugin state — fire-
-    // and-forget dispatchers (mirror) that haven't completed their
-    // background tokio task lose the request. Skip when the new
-    // content is byte-identical to the last successfully-loaded
-    // version: a file-watch event for an atomic-rename rewrite of
-    // identical content is observable-by-inotify but semantically a
-    // no-op.
-    //
-    // Read the file ONCE so the dedup decision and the registry
-    // rebuild operate on identical bytes. The previous two-read
-    // pattern (dedup read + reload_plugins' own read) was TOCTOU-racy
-    // — an atomic-rename landing between the two reads would store
-    // stale bytes in last_reload_bytes against a freshly-loaded
-    // registry, and the NEXT reload's dedup would compare against
-    // the wrong baseline (Gitar review on !163). On I/O-error
-    // fallback we drop to the path-based loader; the second read
-    // will surface the same error with full context.
-    let new_bytes = match std::fs::read(config_path) {
-        Ok(b) => Some(b),
+    // Content-dedup: upstream controllers (HAPTIC) rewrite the file on every
+    // reconcile via atomic rename, and a reload tears down in-flight plugin
+    // state (fire-and-forget dispatchers such as mirror lose their background
+    // work). Dedup and rebuild use one read so they see the same bytes.
+    let bytes = match std::fs::read(config_path) {
+        Ok(bytes) => bytes,
         Err(e) => {
-            tracing::warn!(
+            metrics::record_config_reload_failure();
+            tracing::error!(
                 error = %e,
                 path = %config_path.display(),
-                "failed to read config for dedup check; falling through to a full reload (the real I/O error will surface from the loader)"
+                "config reload failed, keeping current config"
             );
-            None
-        }
-    };
-
-    if let Some(ref bytes) = new_bytes {
-        let prev = last_reload_bytes.lock().await;
-        if reload_is_noop(prev.as_deref(), bytes) {
-            tracing::info!(
-                bytes = bytes.len(),
-                "config file change detected but content unchanged; skipping reload"
-            );
-            metrics::record_config_reload_skipped();
-            // Refresh the success age — the operator's intent ("the
-            // config I want is loaded") is still met, even though we
-            // didn't physically reload.
-            *last_reload_success.lock().await = Instant::now();
-            metrics::update_config_reload_age(0.0);
             return;
         }
-    }
-
-    // Build the registry from the bytes we just read (when available)
-    // so the dedup snapshot stored on success is guaranteed to match
-    // what the registry was built from. Fall back to a path-based
-    // load only when the pre-read failed — in that case there's
-    // nothing useful to cache anyway.
-    let load_result = {
-        let previous = registry.load();
-        match new_bytes.as_deref() {
-            Some(bytes) => reload_plugins_from_bytes(bytes, &previous),
-            None => reload_plugins(config_path, &previous),
-        }
     };
 
+    if applied.matches(&bytes) {
+        tracing::info!(
+            bytes = bytes.len(),
+            "config file change detected but content unchanged; skipping reload"
+        );
+        metrics::record_config_reload_skipped();
+        // Refresh the success age — the operator's intent ("the
+        // config I want is loaded") is still met, even though we
+        // didn't physically reload.
+        *last_reload_success.lock().await = Instant::now();
+        metrics::update_config_reload_age(0.0);
+        return;
+    }
+
+    let load_result = reload_plugins(&bytes, &registry.load());
+
     match load_result {
-        Ok((new_hub_config, new_registry)) => {
+        Ok((new_hub_config, failed_plugins, new_registry)) => {
             let drain_timeout = config::resolve_reload_drain_timeout(&new_hub_config);
             if drain_timeout.is_zero() {
                 tracing::warn!(
@@ -524,9 +500,7 @@ async fn apply_reload(
             }
 
             *last_reload_success.lock().await = Instant::now();
-            if let Some(bytes) = new_bytes {
-                *last_reload_bytes.lock().await = Some(bytes);
-            }
+            applied.record(&bytes, failed_plugins);
             metrics::record_config_reload_success();
             tracing::info!("configuration reloaded successfully");
         }
@@ -537,61 +511,20 @@ async fn apply_reload(
     }
 }
 
-/// Decide whether the bytes just read from the config file are
-/// byte-identical to what was last successfully reloaded. Pure
-/// function so the dedup decision can be unit-tested without standing
-/// up a real `PluginRegistry`. Returns true (skip the reload) only
-/// when both inputs are present AND equal; the startup case (no last
-/// content yet, `None`) always proceeds with a full reload.
-fn reload_is_noop(last: Option<&[u8]>, new: &[u8]) -> bool {
-    last == Some(new)
-}
-
-/// Re-read the config file and rebuild the plugin registry.
-/// On success, returns a new `PluginRegistry` ready to be swapped in.
-///
-/// Used by the I/O-error fallback path in `apply_reload` (when the
-/// pre-dedup read failed and we don't have bytes to pass to the
-/// from-bytes variant). The common path goes through
-/// `reload_plugins_from_bytes` instead, which guarantees the dedup
-/// snapshot stored on success matches the bytes the registry was
-/// built from.
-fn reload_plugins(
-    config_path: &Path,
-    previous: &registry::PluginRegistry,
-) -> anyhow::Result<(config::HubConfig, registry::PluginRegistry)> {
-    let hub_config = config::HubConfig::load(config_path)?;
-    let registry = build_registry_from_hub_config(&hub_config, previous)?;
-    Ok((hub_config, registry))
-}
-
-/// Rebuild the plugin registry from already-read config bytes. Lifts
-/// the parse + plugin-loader pipeline off the filesystem path so the
-/// dedup read and the registry rebuild can share a single byte
-/// buffer (Gitar review on !163 — TOCTOU between two independent
-/// reads of `config_path`). Failures still surface the same error
-/// types as the path-based loader (parse errors are
-/// `config::ConfigError::Parse`; validation errors keep their
-/// validation prefix), so the caller doesn't need to distinguish
-/// which loader ran.
-fn reload_plugins_from_bytes(
-    bytes: &[u8],
-    previous: &registry::PluginRegistry,
-) -> anyhow::Result<(config::HubConfig, registry::PluginRegistry)> {
+fn parse_config(bytes: &[u8]) -> anyhow::Result<config::HubConfig> {
     let content = std::str::from_utf8(bytes)
         .map_err(|e| anyhow::anyhow!("config is not valid UTF-8: {e}"))?;
-    let hub_config = config::HubConfig::load_from_str(content)?;
-    let registry = build_registry_from_hub_config(&hub_config, previous)?;
-    Ok((hub_config, registry))
+    Ok(config::HubConfig::load_from_str(content)?)
 }
 
-/// Build the successor registry. Plugins whose library and params are
-/// unchanged keep their running instance from `previous`; only the
-/// rest are created and initialised anew.
-fn build_registry_from_hub_config(
-    hub_config: &config::HubConfig,
+/// Parse `bytes` and build the successor registry. Plugins whose library
+/// and params are unchanged keep their running instance from `previous`;
+/// only the rest are created and initialised anew.
+fn reload_plugins(
+    bytes: &[u8],
     previous: &registry::PluginRegistry,
-) -> anyhow::Result<registry::PluginRegistry> {
+) -> anyhow::Result<(config::HubConfig, Vec<String>, registry::PluginRegistry)> {
+    let hub_config = parse_config(bytes)?;
     let loaded = plugin_loader::load_all_plugins(
         &hub_config.plugin_dir,
         &hub_config.plugins,
@@ -610,68 +543,7 @@ fn build_registry_from_hub_config(
         loaded = loaded.len() - carried_over,
         "plugins reloaded"
     );
-    Ok(registry::PluginRegistry::build(loaded)?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::reload_is_noop;
-
-    // Dedup decision: identical content is the precondition for skipping
-    // a reload. The chart-driven failure mode (HAPTIC rewriting
-    // spoa-hub-config.toml every reconcile with byte-identical content)
-    // is the case that motivated this whole helper — pin it.
-    #[test]
-    fn reload_is_noop_when_content_matches() {
-        let last = b"plugins = [\"mirror\"]\n";
-        let new = b"plugins = [\"mirror\"]\n";
-        assert!(reload_is_noop(Some(last), new));
-    }
-
-    // Any byte difference must trigger a real reload — including
-    // trailing-whitespace-only or newline-only edits (operators
-    // intentionally tweaking a config and expecting it to take effect).
-    #[test]
-    fn reload_is_noop_false_when_content_differs() {
-        let last = b"plugins = [\"mirror\"]\n";
-        let new = b"plugins = [\"mirror\", \"coraza\"]\n";
-        assert!(!reload_is_noop(Some(last), new));
-    }
-
-    // Startup case: no previous load tracked. The first reload after
-    // startup must always run — we don't know whether what's on disk
-    // matches the embedded startup-time load, so the dedup must
-    // proceed (`reload_is_noop` returns false → caller falls through
-    // to a real reload).
-    #[test]
-    fn reload_is_noop_false_on_first_load() {
-        let new = b"plugins = []\n";
-        assert!(!reload_is_noop(None, new));
-    }
-
-    // Whitespace difference still counts as a difference. Operators
-    // who change only formatting expect the reload to fire — letting
-    // it slip silently would obscure config errors that only become
-    // visible after a reload (e.g. typoed plugin name now in a stale
-    // section that "looks" unchanged on diff).
-    #[test]
-    fn reload_is_noop_false_on_whitespace_only_change() {
-        let last = b"plugins = [\"mirror\"]\n";
-        let new = b"plugins  =  [\"mirror\"]\n";
-        assert!(!reload_is_noop(Some(last), new));
-    }
-
-    // Empty file vs empty-last-known. Empty is a valid content state
-    // (the file existed but was truncated to zero bytes by an upstream
-    // writer between two reconciles); reload should not be skipped
-    // unless the previous content was ALSO empty.
-    #[test]
-    fn reload_is_noop_true_when_both_empty() {
-        assert!(reload_is_noop(Some(b""), b""));
-    }
-    #[test]
-    fn reload_is_noop_false_when_only_new_is_empty() {
-        let last = b"plugins = [\"mirror\"]\n";
-        assert!(!reload_is_noop(Some(last), b""));
-    }
+    let failed = applied_config::failed_plugins(&hub_config.plugins, &loaded);
+    let registry = registry::PluginRegistry::build(loaded)?;
+    Ok((hub_config, failed, registry))
 }

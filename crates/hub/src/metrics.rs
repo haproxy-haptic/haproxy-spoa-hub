@@ -1,11 +1,18 @@
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
 use metrics::{
     Counter, Gauge, Histogram, counter, describe_counter, describe_gauge, describe_histogram,
     gauge, histogram,
 };
+use metrics_exporter_prometheus::PrometheusHandle;
 
-pub fn init_metrics(addr: Option<SocketAddr>) -> anyhow::Result<()> {
+/// Install the Prometheus recorder and return its handle for rendering. Must
+/// run inside a Tokio runtime, which runs the upkeep task.
+///
+/// # Errors
+///
+/// A bucket list is invalid or another global recorder is installed.
+pub fn init_metrics() -> anyhow::Result<PrometheusHandle> {
     // Latency buckets tuned to where the SPOE data path actually lands: fine
     // resolution across the 1ms–10ms band (hub processing and WAF evaluation sit
     // at ~1.5ms mean), so p99 is resolvable instead of collapsing into a coarse
@@ -19,42 +26,46 @@ pub fn init_metrics(addr: Option<SocketAddr>) -> anyhow::Result<()> {
     const FRAME_DELAY_BUCKETS: &[f64] = &[
         0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0, 2.5, 5.0,
     ];
-    if let Some(addr) = addr {
-        let builder = metrics_exporter_prometheus::PrometheusBuilder::new()
-            .with_http_listener(addr)
-            .set_buckets_for_metric(
-                metrics_exporter_prometheus::Matcher::Prefix("spoa_message_duration".into()),
-                LATENCY_BUCKETS,
-            )?
-            .set_buckets_for_metric(
-                metrics_exporter_prometheus::Matcher::Prefix("spoa_plugin_duration".into()),
-                LATENCY_BUCKETS,
-            )?
-            .set_buckets_for_metric(
-                metrics_exporter_prometheus::Matcher::Prefix("spoa_backpressure_wait".into()),
-                LATENCY_BUCKETS,
-            )?
-            .set_buckets_for_metric(
-                metrics_exporter_prometheus::Matcher::Prefix("spoa_ack_flush_duration".into()),
-                LATENCY_BUCKETS,
-            )?
-            .set_buckets_for_metric(
-                metrics_exporter_prometheus::Matcher::Prefix("spoa_frame_".into()),
-                FRAME_DELAY_BUCKETS,
-            )?
-            .set_buckets_for_metric(
-                metrics_exporter_prometheus::Matcher::Full("spoa_ack_batch_size".into()),
-                &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0],
-            )?
-            .add_global_label("service", "haproxy-spoa-hub");
-
-        builder.install()?;
-        crate::plugin_metrics::remember_installed_exporter();
-        tracing::info!(%addr, "prometheus metrics endpoint started");
-    }
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Prefix("spoa_message_duration".into()),
+            LATENCY_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Prefix("spoa_plugin_duration".into()),
+            LATENCY_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Prefix("spoa_backpressure_wait".into()),
+            LATENCY_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Prefix("spoa_ack_flush_duration".into()),
+            LATENCY_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Prefix("spoa_frame_".into()),
+            FRAME_DELAY_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full("spoa_ack_batch_size".into()),
+            &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0],
+        )?
+        .add_global_label("service", "haproxy-spoa-hub")
+        .build_recorder();
+    let handle = recorder.handle();
+    metrics::set_global_recorder(recorder).map_err(|e| anyhow::anyhow!("{e}"))?;
+    crate::plugin_metrics::remember_installed_exporter();
+    let upkeep = handle.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            upkeep.run_upkeep();
+        }
+    });
 
     describe_metrics();
-    Ok(())
+    Ok(handle)
 }
 
 /// Register the description text for every metric the hub emits.
